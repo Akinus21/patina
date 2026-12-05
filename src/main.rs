@@ -477,6 +477,11 @@ fn build_ui(app: &adw::Application) {
     let sidebar_scroll = gtk::ScrolledWindow::builder()
         .child(&sidebar_list)
         .width_request(250)
+        // Expand to fill the sidebar. Without this the scroller keeps its
+        // ~58px natural height inside the full-height box and clips every
+        // tag row below the first — the "cut off tag names" bug (measured
+        // on-device: viewport 58px vs the list's 124px).
+        .vexpand(true)
         .build();
     let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let sidebar_heading = gtk::Label::new(Some("Tags"));
@@ -597,56 +602,6 @@ fn build_ui(app: &adw::Application) {
     wire_events(&ui, new_tag_btn, add_files_btn, new_file_btn, refresh_btn);
     refresh_all(&ui);
     window.present();
-
-    // Debug aid (PATINA_DEBUG_SIZES=1): dump the sidebar rows' real
-    // allocations shortly after the window is up.
-    if std::env::var_os("PATINA_DEBUG_SIZES").is_some() {
-        let ui = ui.clone();
-        glib::timeout_add_seconds_local_once(2, move || {
-            fn dump(w: &gtk::Widget, depth: usize, out: &mut String) {
-                let a = w.allocation();
-                out.push_str(&format!(
-                    "{}{} [{}x{} @ {},{}]\n",
-                    "  ".repeat(depth),
-                    w.type_().name(),
-                    a.width(),
-                    a.height(),
-                    a.x(),
-                    a.y()
-                ));
-                let mut child = w.first_child();
-                while let Some(c) = child {
-                    dump(&c, depth + 1, out);
-                    child = c.next_sibling();
-                }
-            }
-            let mut out = String::from("=== PATINA SIDEBAR DUMP ===\n");
-            let mut row = ui.sidebar_list.first_child();
-            while let Some(r) = row {
-                dump(&r, 0, &mut out);
-                row = r.next_sibling();
-            }
-            out.push_str("=== PATINA ANCESTOR DUMP ===\n");
-            let mut w = ui.sidebar_list.clone().upcast::<gtk::Widget>();
-            loop {
-                let a = w.allocation();
-                out.push_str(&format!(
-                    "{} [{}x{} @ {},{}] vexpand={}\n",
-                    w.type_().name(),
-                    a.width(),
-                    a.height(),
-                    a.x(),
-                    a.y(),
-                    w.property::<bool>("vexpand")
-                ));
-                match w.parent() {
-                    Some(p) => w = p,
-                    None => break,
-                }
-            }
-            eprintln!("{out}");
-        });
-    }
 }
 
 // ---------------------------------------------------------------------------
