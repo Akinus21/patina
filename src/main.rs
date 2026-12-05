@@ -235,7 +235,7 @@ fn rebuild_sidebar(ui: &Rc<Ui>) {
             hbox.append(&toggle);
         }
         let image = gtk::Image::from_icon_name(if tag.is_all() {
-            "star-symbolic"
+            "folder-symbolic"
         } else {
             "folder-symbolic"
         });
