@@ -1,0 +1,965 @@
+//! Patina — a file browser whose folders are Corten tags.
+//!
+//! Corten is the backend (its SQLite DB for reads, its CLI for every
+//! mutation); Patina is the front end. The sidebar shows the tag
+//! hierarchy as a folder tree; the main pane shows the files carrying
+//! the selected tag (or any tag below it), exactly as a normal file
+//! browser shows a folder's contents. Dropping or saving a file into
+//! a tag tags it — the file itself never moves.
+
+mod backend;
+mod db;
+
+use gtk::prelude::*;
+use gtk::subclass::prelude::ObjectSubclassExt;
+use gtk::{gio, glib};
+use adw::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+// ---------------------------------------------------------------------------
+// GObject models
+// ---------------------------------------------------------------------------
+
+mod tag_object {
+    use super::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct TagObject {
+        pub label: RefCell<String>,
+        pub full_path: RefCell<String>,
+        pub is_all: Cell<bool>,
+        pub children: RefCell<Option<gio::ListStore>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for TagObject {
+        const NAME: &'static str = "PatinaTagObject";
+        type Type = super::TagObject;
+        type ParentType = glib::Object;
+    }
+    impl ObjectImpl for TagObject {}
+}
+
+glib::wrapper! {
+    pub struct TagObject(ObjectSubclass<tag_object::TagObject>);
+}
+
+impl TagObject {
+    pub fn new(label: &str, full_path: &str, is_all: bool, children: Option<gio::ListStore>) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = tag_object::TagObject::from_obj(&obj);
+        *imp.label.borrow_mut() = label.to_string();
+        *imp.full_path.borrow_mut() = full_path.to_string();
+        imp.is_all.set(is_all);
+        *imp.children.borrow_mut() = children;
+        obj
+    }
+    pub fn label(&self) -> String {
+        tag_object::TagObject::from_obj(self).label.borrow().clone()
+    }
+    pub fn full_path(&self) -> String {
+        tag_object::TagObject::from_obj(self).full_path.borrow().clone()
+    }
+    pub fn is_all(&self) -> bool {
+        tag_object::TagObject::from_obj(self).is_all.get()
+    }
+    pub fn children(&self) -> Option<gio::ListStore> {
+        tag_object::TagObject::from_obj(self).children.borrow().clone()
+    }
+}
+
+mod file_object {
+    use super::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct FileObject {
+        pub name: RefCell<String>,
+        pub path: RefCell<String>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for FileObject {
+        const NAME: &'static str = "PatinaFileObject";
+        type Type = super::FileObject;
+        type ParentType = glib::Object;
+    }
+    impl ObjectImpl for FileObject {}
+}
+
+glib::wrapper! {
+    pub struct FileObject(ObjectSubclass<file_object::FileObject>);
+}
+
+impl FileObject {
+    pub fn new(path: &str) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = file_object::FileObject::from_obj(&obj);
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string());
+        *imp.name.borrow_mut() = name;
+        *imp.path.borrow_mut() = path.to_string();
+        obj
+    }
+    pub fn name(&self) -> String {
+        file_object::FileObject::from_obj(self).name.borrow().clone()
+    }
+    pub fn path(&self) -> String {
+        file_object::FileObject::from_obj(self).path.borrow().clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared UI state
+// ---------------------------------------------------------------------------
+
+struct Ui {
+    window: adw::ApplicationWindow,
+    toasts: adw::ToastOverlay,
+    sidebar_list: gtk::ListView,
+    sidebar_root: gio::ListStore,
+    grid: gtk::GridView,
+    file_store: gio::ListStore,
+    selection: gtk::SingleSelection,
+    content_title: gtk::Label,
+    content_stack: gtk::Stack,
+    search: gtk::SearchEntry,
+    /// None = All Files; Some(tag) = that tag. Meaningless while
+    /// `searching` is true.
+    current_tag: RefCell<Option<String>>,
+    searching: Cell<bool>,
+    /// Tag the sidebar context menu was opened on.
+    context_tag: RefCell<Option<String>>,
+}
+
+fn toast(ui: &Rc<Ui>, msg: &str) {
+    ui.toasts.add_toast(adw::Toast::new(msg));
+}
+
+fn main() {
+    let app = adw::Application::builder()
+        .application_id("com.akinus21.patina")
+        .build();
+    app.connect_activate(build_ui);
+    app.run();
+}
+
+// ---------------------------------------------------------------------------
+// Data loading
+// ---------------------------------------------------------------------------
+
+fn build_tag_store() -> gio::ListStore {
+    let root = gio::ListStore::new::<TagObject>();
+    root.append(&TagObject::new("All Files", "", true, None));
+    if let Ok(conn) = db::open_ro() {
+        if let Ok(tags) = db::all_tags(&conn) {
+            let names: Vec<String> = tags.into_iter().map(|(_, n, _)| n).collect();
+            for node in db::build_tree(&names) {
+                root.append(&tag_object_from_node(&node));
+            }
+        }
+    }
+    root
+}
+
+fn tag_object_from_node(node: &db::TagNode) -> TagObject {
+    let children = if node.children.is_empty() {
+        None
+    } else {
+        let store = gio::ListStore::new::<TagObject>();
+        for child in &node.children {
+            store.append(&tag_object_from_node(child));
+        }
+        Some(store)
+    };
+    TagObject::new(&node.label, &node.full_path, false, children)
+}
+
+fn fill_files(ui: &Rc<Ui>, paths: &[String]) {
+    ui.file_store.remove_all();
+    for p in paths {
+        ui.file_store.append(&FileObject::new(p));
+    }
+    let has = !paths.is_empty();
+    ui.content_stack
+        .set_visible_child_name(if has { "files" } else { "empty" });
+}
+
+fn show_tag(ui: &Rc<Ui>, tag: Option<String>) {
+    ui.searching.set(false);
+    let label = tag.clone().unwrap_or_else(|| "All Files".to_string());
+    match db::open_ro().and_then(|conn| db::files_for_tag(&conn, tag.as_deref())) {
+        Ok(paths) => {
+            ui.content_title.set_text(&format!(
+                "{} — {} file{}",
+                label,
+                paths.len(),
+                if paths.len() == 1 { "" } else { "s" }
+            ));
+            fill_files(ui, &paths);
+        }
+        Err(e) => {
+            ui.content_title.set_text(&label);
+            toast(ui, &e);
+            fill_files(ui, &[]);
+        }
+    }
+    *ui.current_tag.borrow_mut() = tag;
+}
+
+fn refresh_all(ui: &Rc<Ui>) {
+    let current = ui.current_tag.borrow().clone();
+    let fresh_root = build_tag_store();
+    ui.sidebar_root.remove_all();
+    while let Some(item) = fresh_root.item(0) {
+        ui.sidebar_root.append(&item);
+        fresh_root.remove(0);
+    }
+    if !ui.searching.get() {
+        show_tag(ui, current);
+    }
+}
+
+fn selected_file(ui: &Rc<Ui>) -> Option<FileObject> {
+    ui.selection
+        .selected_item()
+        .and_then(|o| o.downcast::<FileObject>().ok())
+}
+
+fn open_file(ui: &Rc<Ui>, file: &FileObject) {
+    let path = file.path();
+    let uri = gio::File::for_path(&path).uri();
+    if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+        toast(ui, &format!("Could not open {}: {}", file.name(), e));
+    }
+}
+
+fn current_real_tag(ui: &Rc<Ui>) -> Option<String> {
+    if ui.searching.get() {
+        None
+    } else {
+        ui.current_tag.borrow().clone()
+    }
+}
+
+fn tag_paths_into(ui: &Rc<Ui>, tag: &str, paths: &[String]) {
+    let mut errors = Vec::new();
+    for p in paths {
+        if let Err(e) = backend::tag_file(p, tag) {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        toast(
+            ui,
+            &format!("Tagged {} file{} into {}", paths.len(), if paths.len() == 1 { "" } else { "s" }, tag),
+        );
+    } else {
+        toast(ui, &errors.join("; "));
+    }
+    refresh_all(ui);
+}
+
+// ---------------------------------------------------------------------------
+// Small modal prompt (name / optional second field), no API roulette
+// ---------------------------------------------------------------------------
+
+fn prompt_dialog(
+    ui: &Rc<Ui>,
+    title: &str,
+    field_labels: &[&str],
+    ok_label: &str,
+    on_ok: impl Fn(Vec<String>) + 'static,
+) {
+    let dialog = gtk::Window::builder()
+        .transient_for(&ui.window)
+        .modal(true)
+        .title(title)
+        .default_width(360)
+        .build();
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
+    header.set_show_start_title_buttons(false);
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
+    let mut entries = Vec::new();
+    for label in field_labels {
+        let entry = gtk::Entry::builder()
+            .placeholder_text(*label)
+            .activates_default(true)
+            .build();
+        vbox.append(&entry);
+        entries.push(entry);
+    }
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label(ok_label);
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    vbox.append(&buttons);
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    layout.append(&header);
+    layout.append(&vbox);
+    dialog.set_child(Some(&layout));
+    dialog.set_default_widget(Some(&ok));
+
+    let d = dialog.clone();
+    cancel.connect_clicked(move |_| d.close());
+    if let Some(first) = entries.first() {
+        first.grab_focus();
+    }
+    let d2 = dialog.clone();
+    ok.connect_clicked(move |_| {
+        let values: Vec<String> = entries.iter().map(|e| e.text().to_string()).collect();
+        d2.close();
+        on_ok(values);
+    });
+    dialog.present();
+}
+
+// ---------------------------------------------------------------------------
+// Context-menu helpers
+// ---------------------------------------------------------------------------
+
+/// Position (model index) of the direct child of `container` under
+/// the pointer, recorded on each cell at bind time.
+fn child_position_at(container: &gtk::Widget, x: f64, y: f64) -> Option<u32> {
+    // Walk up from the picked widget: the first ancestor carrying a
+    // recorded position is the cell (list-internal wrapper widgets sit
+    // between the cell and the view, so don't assume a fixed depth).
+    let mut target = container.pick(x, y, gtk::PickFlags::DEFAULT)?;
+    loop {
+        if let Some(pos) = unsafe { target.data::<u32>("patina-position") } {
+            return Some(unsafe { *pos.as_ptr() });
+        }
+        if target == *container {
+            return None;
+        }
+        target = target.parent()?;
+    }
+}
+
+fn popup_menu(parent: &gtk::Widget, menu: &gio::Menu, x: f64, y: f64) {
+    let popover = gtk::PopoverMenu::from_model(Some(menu));
+    popover.set_parent(parent);
+    popover.set_has_arrow(false);
+    popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    popover.popup();
+    // Unparent after it closes so the next right-click can build a
+    // fresh one without GTK warnings about reparenting.
+    popover.connect_closed(|p| p.unparent());
+}
+
+// ---------------------------------------------------------------------------
+// UI construction
+// ---------------------------------------------------------------------------
+
+fn build_ui(app: &adw::Application) {
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Patina")
+        .default_width(1100)
+        .default_height(700)
+        .build();
+
+    // --- header bar -------------------------------------------------
+    let header = adw::HeaderBar::new();
+    let new_tag_btn = gtk::Button::from_icon_name("list-add-symbolic");
+    new_tag_btn.set_tooltip_text(Some("New Tag"));
+    let add_files_btn = gtk::Button::from_icon_name("document-open-symbolic");
+    add_files_btn.set_tooltip_text(Some("Add Files to Tag"));
+    let new_file_btn = gtk::Button::from_icon_name("document-new-symbolic");
+    new_file_btn.set_tooltip_text(Some("New File in Tag"));
+    let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+    refresh_btn.set_tooltip_text(Some("Refresh"));
+    header.pack_start(&new_tag_btn);
+    header.pack_start(&add_files_btn);
+    header.pack_start(&new_file_btn);
+    header.pack_end(&refresh_btn);
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Tag query, e.g. work and not archived"));
+    search.set_width_chars(36);
+    header.set_title_widget(Some(&search));
+
+    // --- sidebar ----------------------------------------------------
+    let sidebar_root = build_tag_store();
+    let tree_model = gtk::TreeListModel::new(sidebar_root.clone(), false, false, |item| {
+        item.downcast_ref::<TagObject>()
+            .and_then(|tag| tag.children())
+            .map(|store| store.upcast::<gio::ListModel>())
+    });
+    let sidebar_selection = gtk::SingleSelection::new(Some(tree_model.clone()));
+    let sidebar_factory = gtk::SignalListItemFactory::new();
+    sidebar_factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let expander = gtk::TreeExpander::new();
+        let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let image = gtk::Image::from_icon_name("folder-symbolic");
+        let label = gtk::Label::new(None);
+        label.set_halign(gtk::Align::Start);
+        hbox.append(&image);
+        hbox.append(&label);
+        expander.set_child(Some(&hbox));
+        item.set_child(Some(&expander));
+    });
+    sidebar_factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let row = item
+            .item()
+            .and_then(|o| o.downcast::<gtk::TreeListRow>().ok())
+            .unwrap();
+        let tag = row.item().and_then(|o| o.downcast::<TagObject>().ok()).unwrap();
+        let expander = item.child().and_then(|c| c.downcast::<gtk::TreeExpander>().ok()).unwrap();
+        expander.set_list_row(Some(&row));
+        let hbox = expander.child().unwrap();
+        let label = hbox.last_child().and_then(|c| c.downcast::<gtk::Label>().ok()).unwrap();
+        label.set_text(&tag.label());
+        let image = hbox.first_child().and_then(|c| c.downcast::<gtk::Image>().ok()).unwrap();
+        image.set_icon_name(Some(if tag.is_all() {
+            "star-symbolic"
+        } else {
+            "folder-symbolic"
+        }));
+        unsafe { item.child().unwrap().set_data::<u32>("patina-position", item.position()) };
+    });
+    let sidebar_list = gtk::ListView::new(Some(sidebar_selection.clone()), Some(sidebar_factory));
+    sidebar_list.add_css_class("navigation-sidebar");
+    let sidebar_scroll = gtk::ScrolledWindow::builder()
+        .child(&sidebar_list)
+        .width_request(250)
+        .build();
+    let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let sidebar_heading = gtk::Label::new(Some("Tags"));
+    sidebar_heading.add_css_class("title-4");
+    sidebar_heading.set_halign(gtk::Align::Start);
+    sidebar_heading.set_margin_top(12);
+    sidebar_heading.set_margin_bottom(12);
+    sidebar_heading.set_margin_start(12);
+    sidebar_heading.set_margin_end(12);
+    sidebar_box.append(&sidebar_heading);
+    sidebar_box.append(&sidebar_scroll);
+
+    // --- content ----------------------------------------------------
+    let file_store = gio::ListStore::new::<FileObject>();
+    let selection = gtk::SingleSelection::new(Some(file_store.clone()));
+    let grid_factory = gtk::SignalListItemFactory::new();
+    grid_factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        vbox.set_margin_top(6);
+        vbox.set_margin_bottom(6);
+        vbox.set_margin_start(6);
+        vbox.set_margin_end(6);
+        vbox.set_size_request(112, -1);
+        let image = gtk::Image::new();
+        image.set_pixel_size(48);
+        let label = gtk::Label::new(None);
+        label.set_wrap(true);
+        label.set_justify(gtk::Justification::Center);
+        label.set_lines(2);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_max_width_chars(14);
+        vbox.append(&image);
+        vbox.append(&label);
+        item.set_child(Some(&vbox));
+    });
+    grid_factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let file = item.item().and_then(|o| o.downcast::<FileObject>().ok()).unwrap();
+        let vbox = item.child().unwrap();
+        let image = vbox.first_child().and_then(|c| c.downcast::<gtk::Image>().ok()).unwrap();
+        let label = vbox.last_child().and_then(|c| c.downcast::<gtk::Label>().ok()).unwrap();
+        label.set_text(&file.name());
+        let gfile = gio::File::for_path(file.path());
+        let exists = gfile.query_exists(gio::Cancellable::NONE);
+        match gfile.query_info("standard::icon", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
+            Ok(info) => {
+                if let Some(icon) = info.icon() {
+                    image.set_from_gicon(&icon);
+                }
+            }
+            Err(_) => image.set_icon_name(Some("text-x-generic-symbolic")),
+        }
+        image.set_opacity(if exists { 1.0 } else { 0.45 });
+        if exists {
+            label.remove_css_class("dim-label");
+        } else {
+            label.add_css_class("dim-label");
+        }
+        unsafe { vbox.set_data::<u32>("patina-position", item.position()) };
+    });
+    let grid = gtk::GridView::new(Some(selection.clone()), Some(grid_factory));
+    grid.set_max_columns(12);
+    let grid_scroll = gtk::ScrolledWindow::builder().child(&grid).hexpand(true).vexpand(true).build();
+
+    let empty_page = adw::StatusPage::builder()
+        .icon_name("folder-symbolic")
+        .title("No Files")
+        .description("Drop files here, or use Add Files, to tag them into this tag.")
+        .build();
+    let content_stack = gtk::Stack::new();
+    content_stack.add_named(&grid_scroll, Some("files"));
+    content_stack.add_named(&empty_page, Some("empty"));
+
+    let content_title = gtk::Label::new(Some("All Files"));
+    content_title.add_css_class("title-4");
+    content_title.set_halign(gtk::Align::Start);
+    content_title.set_margin_top(12);
+    content_title.set_margin_bottom(12);
+    content_title.set_margin_start(12);
+    content_title.set_margin_end(12);
+    let content_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content_box.append(&content_title);
+    content_box.append(&content_stack);
+
+    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+    paned.set_start_child(Some(&sidebar_box));
+    paned.set_end_child(Some(&content_box));
+    paned.set_position(250);
+    paned.set_resize_start_child(false);
+    paned.set_shrink_start_child(false);
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&paned));
+
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&toolbar));
+    window.set_content(Some(&toasts));
+
+    let ui = Rc::new(Ui {
+        window: window.clone(),
+        toasts,
+        sidebar_list: sidebar_list.clone(),
+        sidebar_root,
+        grid: grid.clone(),
+        file_store,
+        selection: selection.clone(),
+        content_title,
+        content_stack,
+        search: search.clone(),
+        current_tag: RefCell::new(None),
+        searching: Cell::new(false),
+        context_tag: RefCell::new(None),
+    });
+    wire_events(&ui, &sidebar_selection, new_tag_btn, add_files_btn, new_file_btn, refresh_btn);
+    refresh_all(&ui);
+    window.present();
+}
+
+// ---------------------------------------------------------------------------
+// Event wiring
+// ---------------------------------------------------------------------------
+
+/// Remove `file` from the tag being browsed: untag the current tag
+/// and every descendant tag the file carries (a file shown under
+/// `school` may only be tagged `school/art` — removing it from the
+/// folder means removing what put it there).
+fn untag_selected(ui: &Rc<Ui>) {
+    let Some(file) = selected_file(ui) else { return };
+    let Some(tag) = current_real_tag(ui) else {
+        toast(ui, "Select a tag first — in All Files or search results there is no folder to remove from.");
+        return;
+    };
+    let path = file.path();
+    let tags = db::open_ro()
+        .and_then(|conn| db::tags_for_file(&conn, &path))
+        .unwrap_or_default();
+    let mut removed = 0;
+    for t in &tags {
+        if t == &tag || t.starts_with(&format!("{}/", tag)) {
+            if backend::untag_file(&path, t).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed == 0 {
+        // Fall back to the plain untag of the browsed tag itself.
+        let _ = backend::untag_file(&path, &tag);
+    }
+    toast(ui, &format!("Removed {} from {}", file.name(), tag));
+    refresh_all(ui);
+}
+
+fn wire_events(
+    ui: &Rc<Ui>,
+    sidebar_selection: &gtk::SingleSelection,
+    new_tag_btn: gtk::Button,
+    add_files_btn: gtk::Button,
+    new_file_btn: gtk::Button,
+    refresh_btn: gtk::Button,
+) {
+    // Sidebar selection → show that tag's files.
+    {
+        let ui = ui.clone();
+        sidebar_selection.connect_selection_changed(move |sel, _, _| {
+            if let Some(item) = sel.selected_item() {
+                if let Ok(row) = item.downcast::<gtk::TreeListRow>() {
+                    if let Some(obj) = row.item() {
+                        if let Ok(tag) = obj.downcast::<TagObject>() {
+                            if tag.is_all() {
+                                show_tag(&ui, None);
+                            } else {
+                                show_tag(&ui, Some(tag.full_path()));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Double-click a file → open it.
+    {
+        let ui2 = ui.clone();
+        ui.grid.connect_activate(move |_, position| {
+            if let Some(obj) = ui2.file_store.item(position) {
+                if let Ok(file) = obj.downcast::<FileObject>() {
+                    open_file(&ui2, &file);
+                }
+            }
+        });
+    }
+
+    // Context-menu actions.
+    let actions = gio::SimpleActionGroup::new();
+    {
+        let ui = ui.clone();
+        let a = gio::SimpleAction::new("open", None);
+        a.connect_activate(move |_, _| {
+            if let Some(f) = selected_file(&ui) {
+                open_file(&ui, &f);
+            }
+        });
+        actions.add_action(&a);
+    }
+    {
+        let ui = ui.clone();
+        let a = gio::SimpleAction::new("reveal", None);
+        a.connect_activate(move |_, _| {
+            if let Some(f) = selected_file(&ui) {
+                if let Some(parent) = std::path::Path::new(&f.path()).parent() {
+                    let uri = gio::File::for_path(parent).uri();
+                    let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
+                }
+            }
+        });
+        actions.add_action(&a);
+    }
+    {
+        let ui = ui.clone();
+        let a = gio::SimpleAction::new("untag", None);
+        a.connect_activate(move |_, _| untag_selected(&ui));
+        actions.add_action(&a);
+    }
+    {
+        let ui = ui.clone();
+        let a = gio::SimpleAction::new("delete-tag", None);
+        a.connect_activate(move |_, _| {
+            let Some(tag) = ui.context_tag.borrow().clone() else { return };
+            let ui2 = ui.clone();
+            prompt_confirm(
+                &ui,
+                &format!("Delete tag '{}'?", tag),
+                "Files are never deleted — they only lose this tag (and its subtree).",
+                "Delete Tag",
+                move || match backend::delete_tag(&tag) {
+                    Ok(_) => {
+                        toast(&ui2, &format!("Deleted tag {}", tag));
+                        *ui2.current_tag.borrow_mut() = None;
+                        refresh_all(&ui2);
+                    }
+                    Err(e) => toast(&ui2, &e),
+                },
+            );
+        });
+        actions.add_action(&a);
+    }
+    ui.window.insert_action_group("win", Some(&actions));
+
+    // Right-click on the file grid.
+    {
+        let ui = ui.clone();
+        let grid = ui.grid.clone();
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        gesture.connect_pressed(move |_, _, x, y| {
+            if let Some(pos) = child_position_at(ui.grid.upcast_ref(), x, y) {
+                ui.selection.set_selected(pos);
+                let menu = gio::Menu::new();
+                menu.append(Some("Open"), Some("win.open"));
+                menu.append(Some("Show in Folder"), Some("win.reveal"));
+                menu.append(Some("Remove from Tag"), Some("win.untag"));
+                popup_menu(ui.grid.upcast_ref(), &menu, x, y);
+            }
+        });
+        grid.add_controller(gesture);
+    }
+
+    // Right-click on the tag tree.
+    {
+        let ui = ui.clone();
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        let list = ui.sidebar_list.clone();
+        let list_in = list.clone();
+        gesture.connect_pressed(move |_, _, x, y| {
+            if let Some(pos) = child_position_at(list_in.upcast_ref(), x, y) {
+                if let Some(model) = list_in.model() {
+                    if let Some(item) = model.item(pos) {
+                        if let Ok(row) = item.downcast::<gtk::TreeListRow>() {
+                            if let Some(obj) = row.item() {
+                                if let Ok(tag) = obj.downcast::<TagObject>() {
+                                    if !tag.is_all() {
+                                        *ui.context_tag.borrow_mut() = Some(tag.full_path());
+                                        let menu = gio::Menu::new();
+                                        menu.append(Some("Delete Tag"), Some("win.delete-tag"));
+                                        popup_menu(list_in.upcast_ref(), &menu, x, y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        list.add_controller(gesture);
+    }
+
+    // Delete key removes the selected file from the tag.
+    {
+        let ui = ui.clone();
+        let grid = ui.grid.clone();
+        let key = gtk::EventControllerKey::new();
+        key.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk::gdk::Key::Delete {
+                untag_selected(&ui);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        grid.add_controller(key);
+    }
+
+    // Drag & drop files in → tag them.
+    for target_widget in [ui.grid.upcast_ref::<gtk::Widget>().clone(), ui.content_stack.upcast_ref::<gtk::Widget>().clone()] {
+        let ui = ui.clone();
+        let drop = gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::COPY);
+        drop.connect_drop(move |_, value, _, _| {
+            let Ok(file_list) = value.get::<gtk::gdk::FileList>() else { return false };
+            let Some(tag) = current_real_tag(&ui) else {
+                toast(&ui, "Select a tag first, then drop files into it.");
+                return false;
+            };
+            let paths: Vec<String> = file_list
+                .files()
+                .iter()
+                .filter_map(|f| f.path().map(|p| p.to_string_lossy().to_string()))
+                .collect();
+            if paths.is_empty() {
+                return false;
+            }
+            tag_paths_into(&ui, &tag, &paths);
+            true
+        });
+        target_widget.add_controller(drop);
+    }
+
+    // Header buttons.
+    {
+        let ui = ui.clone();
+        new_tag_btn.connect_clicked(move |_| {
+            let ui2 = ui.clone();
+            prompt_dialog(
+                &ui,
+                "New Tag",
+                &["Tag name (use / for hierarchy, e.g. school/art)", "Description"],
+                "Create",
+                move |values| {
+                    let name = values.first().map(|s| s.trim().to_string()).unwrap_or_default();
+                    if name.is_empty() {
+                        return;
+                    }
+                    let desc = values.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
+                    match backend::new_tag(&name, &desc) {
+                        Ok(_) => {
+                            toast(&ui2, &format!("Created tag {}", name));
+                            refresh_all(&ui2);
+                        }
+                        Err(e) => toast(&ui2, &e),
+                    }
+                },
+            );
+        });
+    }
+    {
+        let ui = ui.clone();
+        add_files_btn.connect_clicked(move |_| {
+            let Some(tag) = current_real_tag(&ui) else {
+                toast(&ui, "Select a tag first, then add files to it.");
+                return;
+            };
+            let dialog = gtk::FileDialog::builder()
+                .title(format!("Add Files to {}", tag))
+                .modal(true)
+                .build();
+            let ui2 = ui.clone();
+            dialog.open_multiple(
+                Some(&ui.window),
+                gio::Cancellable::NONE,
+                move |result| {
+                    if let Ok(files) = result {
+                        let mut paths = Vec::new();
+                        for i in 0..files.n_items() {
+                            if let Some(obj) = files.item(i) {
+                                if let Ok(f) = obj.downcast::<gio::File>() {
+                                    if let Some(p) = f.path() {
+                                        paths.push(p.to_string_lossy().to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if !paths.is_empty() {
+                            tag_paths_into(&ui2, &tag, &paths);
+                        }
+                    }
+                },
+            );
+        });
+    }
+    {
+        let ui = ui.clone();
+        new_file_btn.connect_clicked(move |_| {
+            let Some(tag) = current_real_tag(&ui) else {
+                toast(&ui, "Select a tag first, then create the file in it.");
+                return;
+            };
+            let ui2 = ui.clone();
+            prompt_dialog(
+                &ui,
+                "New File",
+                &["File name (created in ~/Documents)"],
+                "Create",
+                move |values| {
+                    let name = values.first().map(|s| s.trim().to_string()).unwrap_or_default();
+                    if name.is_empty() || name.contains('/') {
+                        toast(&ui2, "Give a plain file name, no slashes.");
+                        return;
+                    }
+                    let docs = std::env::var_os("HOME")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_default()
+                        .join("Documents");
+                    let _ = std::fs::create_dir_all(&docs);
+                    let path = docs.join(&name);
+                    if path.exists() {
+                        // Tag the existing file instead of clobbering it.
+                        tag_paths_into(&ui2, &tag, &[path.to_string_lossy().to_string()]);
+                        return;
+                    }
+                    match std::fs::File::create(&path) {
+                        Ok(_) => tag_paths_into(&ui2, &tag, &[path.to_string_lossy().to_string()]),
+                        Err(e) => toast(&ui2, &format!("Could not create file: {}", e)),
+                    }
+                },
+            );
+        });
+    }
+    {
+        let ui = ui.clone();
+        refresh_btn.connect_clicked(move |_| refresh_all(&ui));
+    }
+
+    // Search: Enter runs the backend boolean query; Esc clears.
+    {
+        let ui2 = ui.clone();
+        ui.search.connect_activate(move |entry| {
+            let ui = &ui2;
+            let query = entry.text().to_string();
+            if query.trim().is_empty() {
+                return;
+            }
+            match backend::query_files(&query) {
+                Ok(paths) => {
+                    ui.searching.set(true);
+                    ui.content_title.set_text(&format!(
+                        "Results for '{}' — {} file{}",
+                        query,
+                        paths.len(),
+                        if paths.len() == 1 { "" } else { "s" }
+                    ));
+                    fill_files(&ui, &paths);
+                }
+                Err(e) => toast(&ui, &e),
+            }
+        });
+    }
+    {
+        let ui2 = ui.clone();
+        ui.search.connect_stop_search(move |entry| {
+            let ui = &ui2;
+            entry.set_text("");
+            let current = ui.current_tag.borrow().clone();
+            show_tag(&ui, current);
+        });
+    }
+}
+
+/// Yes/no confirmation using the same hand-rolled modal as the
+/// prompts, so behavior is identical everywhere.
+fn prompt_confirm(
+    ui: &Rc<Ui>,
+    title: &str,
+    body: &str,
+    ok_label: &str,
+    on_ok: impl Fn() + 'static,
+) {
+    let dialog = gtk::Window::builder()
+        .transient_for(&ui.window)
+        .modal(true)
+        .title(title)
+        .default_width(380)
+        .build();
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
+    header.set_show_start_title_buttons(false);
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
+    let label = gtk::Label::new(Some(body));
+    label.set_wrap(true);
+    label.set_halign(gtk::Align::Start);
+    vbox.append(&label);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label(ok_label);
+    ok.add_css_class("destructive-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    vbox.append(&buttons);
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    layout.append(&header);
+    layout.append(&vbox);
+    dialog.set_child(Some(&layout));
+    let d = dialog.clone();
+    cancel.connect_clicked(move |_| d.close());
+    let d2 = dialog.clone();
+    ok.connect_clicked(move |_| {
+        d2.close();
+        on_ok();
+    });
+    dialog.present();
+}

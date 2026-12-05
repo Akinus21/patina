@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Patina
+Comment=Corten tag file browser
+Exec=patina
+Icon=folder
+Type=Application
+Categories=FileManager;Utility;

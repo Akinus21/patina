@@ -1,0 +1,172 @@
+name: Build Patina
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            pkg-config \
+            build-essential
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Build (release)
+        run: cargo build --release 2>&1 | tee build.log
+
+      - name: Verify binary
+        run: |
+          BINARY="target/release/patina"
+          if [ ! -f "$BINARY" ]; then
+            echo "ERROR: Binary not found"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$BINARY")
+          echo "Binary size: $SIZE bytes"
+          if [ "$SIZE" -lt 100000 ]; then
+            echo "ERROR: Binary too small ($SIZE bytes)"
+            exit 1
+          fi
+          echo "Build successful!"
+
+      - name: Upload artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: patina-release
+          path: target/release/patina
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Compute new tag
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: tag
+        run: |
+          git fetch --tags
+          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
+          VERSION=$(echo "$PREV_TAG" | sed 's/^v//')
+          MAJOR=$(echo "$VERSION" | cut -d. -f1 | sed 's/^0*//')
+          MINOR=$(echo "$VERSION" | cut -d. -f2 | sed 's/^0*//')
+          PATCH=$(echo "$VERSION" | cut -d. -f3 | sed 's/^0*//')
+          [ -z "$MAJOR" ] && MAJOR=0
+          [ -z "$MINOR" ] && MINOR=0
+          [ -z "$PATCH" ] && PATCH=0
+          while git rev-parse "v${MAJOR}.${MINOR}.${PATCH}" >/dev/null 2>&1; do
+            PATCH=$((10#$PATCH + 1))
+          done
+          NEW_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          echo "new_tag=$NEW_TAG" >> $GITHUB_OUTPUT
+
+      - name: Tag and create GitHub release with tarball
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.email "patina-bot@akinus21.com"
+          git config --global user.name "Patina Bot"
+
+          NEW_TAG="${{ steps.tag.outputs.new_tag }}"
+          BINARY="target/release/patina"
+
+          if [ ! -s "$BINARY" ]; then
+            echo "ERROR: Binary missing or empty at $BINARY"
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "$BINARY" dist/patina
+          cp patina.desktop dist/patina.desktop
+          chmod +x dist/patina
+          ASSET="patina-linux-x86_64.tar.gz"
+          tar czf "$ASSET" -C dist patina patina.desktop
+
+          SHA256=$(sha256sum "$ASSET" | awk '{print $1}')
+          SIZE=$(stat -c%s "$ASSET")
+          echo "Asset size: $SIZE bytes"
+          echo "SHA256: $SHA256"
+
+          if [ "$SIZE" -lt 100000 ]; then
+            echo "ERROR: Asset too small"
+            exit 1
+          fi
+
+          git tag -a "$NEW_TAG" -m "Release $NEW_TAG"
+          git push origin "$NEW_TAG"
+
+          gh release create "$NEW_TAG" "$ASSET" --title "$NEW_TAG" --notes ""
+
+          echo "sha256=$SHA256" >> $GITHUB_OUTPUT
+          echo "new_tag=$NEW_TAG" >> $GITHUB_OUTPUT
+
+      # The tap push uses a per-repo deploy key (write access to
+      # homebrew-tap only), stored as this repo's TAP_DEPLOY_KEY secret
+      # — no broad PAT in CI.
+      - name: Checkout homebrew-tap
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          repository: Akinus21/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          path: tap-homebrew-tap
+
+      - name: Update homebrew tap
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          git config --global user.email "patina-bot@akinus21.com"
+          git config --global user.name "Patina Bot"
+
+          NEW_TAG="${{ steps.tag.outputs.new_tag }}"
+          SHA256="${{ steps.release.outputs.sha256 }}"
+          BINARY_URL="https://github.com/Akinus21/patina/releases/download/${NEW_TAG}/patina-linux-x86_64.tar.gz"
+
+          export PATINA_VERSION="${NEW_TAG#v}"
+
+          cd "$GITHUB_WORKSPACE/tap-homebrew-tap"
+          mkdir -p Formula
+
+          sed -e "s|{{VERSION}}|${PATINA_VERSION}|g" \
+              -e "s|{{URL}}|${BINARY_URL}|g" \
+              -e "s|{{SHA256}}|${SHA256}|g" \
+              "$GITHUB_WORKSPACE/.github/workflows/patina_formula.tpl" > Formula/patina.rb
+
+          git add Formula/patina.rb
+          git commit -m "Update patina to ${NEW_TAG}"
+          git push origin "HEAD:master"

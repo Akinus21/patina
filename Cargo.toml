@@ -1,0 +1,16 @@
+[package]
+name = "patina"
+version = "0.1.0"
+edition = "2021"
+description = "Patina: a file-browser front end for Corten, the tag-based file system. Tags are the folders."
+license = "MIT"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
