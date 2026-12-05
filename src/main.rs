@@ -399,24 +399,48 @@ fn build_ui(app: &adw::Application) {
     });
     let sidebar_selection = gtk::SingleSelection::new(Some(tree_model.clone()));
     let sidebar_factory = gtk::SignalListItemFactory::new();
+    // The sidebar rows are hand-built (indent + disclosure button + icon +
+    // label) rather than a gtk::TreeExpander: on GTK 4.22 (Fedora 44) the
+    // TreeExpander's rows collapsed to a few pixels tall, clipping the tag
+    // names, while plain widgets measure correctly on every GTK version.
     sidebar_factory.connect_setup(|_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        let expander = gtk::TreeExpander::new();
         let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        // GTK 4.22's list measuring can collapse TreeExpander rows whose
-        // content has no intrinsic height at setup time (the tag rows
-        // rendered a few pixels tall on Fedora's gtk4 4.22). Pin the row
-        // content height so rows can never collapse.
         hbox.set_height_request(36);
+        let toggle = gtk::Button::new();
+        toggle.add_css_class("flat");
+        toggle.set_focusable(false);
+        toggle.set_valign(gtk::Align::Center);
+        let toggle_icon = gtk::Image::from_icon_name("pan-end-symbolic");
+        toggle.set_child(Some(&toggle_icon));
         let image = gtk::Image::from_icon_name("folder-symbolic");
         image.set_valign(gtk::Align::Center);
         let label = gtk::Label::new(None);
         label.set_halign(gtk::Align::Start);
         label.set_valign(gtk::Align::Center);
+        hbox.append(&toggle);
         hbox.append(&image);
         hbox.append(&label);
-        expander.set_child(Some(&hbox));
-        item.set_child(Some(&expander));
+        // The toggle acts on whichever row the recycled item is currently
+        // bound to; bind keeps this cell current.
+        let cell: Rc<RefCell<Option<gtk::TreeListRow>>> = Rc::new(RefCell::new(None));
+        let click_cell = cell.clone();
+        let click_icon = toggle_icon.clone();
+        toggle.connect_clicked(move |_| {
+            if let Some(row) = click_cell.borrow().as_ref() {
+                let expanded = !row.is_expanded();
+                row.set_expanded(expanded);
+                click_icon.set_icon_name(Some(if expanded {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-end-symbolic"
+                }));
+            }
+        });
+        unsafe {
+            hbox.set_data::<Rc<RefCell<Option<gtk::TreeListRow>>>>("patina-row-cell", cell)
+        };
+        item.set_child(Some(&hbox));
     });
     sidebar_factory.connect_bind(|_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
@@ -425,18 +449,46 @@ fn build_ui(app: &adw::Application) {
             .and_then(|o| o.downcast::<gtk::TreeListRow>().ok())
             .unwrap();
         let tag = row.item().and_then(|o| o.downcast::<TagObject>().ok()).unwrap();
-        let expander = item.child().and_then(|c| c.downcast::<gtk::TreeExpander>().ok()).unwrap();
-        expander.set_list_row(Some(&row));
-        let hbox = expander.child().unwrap();
-        let label = hbox.last_child().and_then(|c| c.downcast::<gtk::Label>().ok()).unwrap();
+        let hbox = item.child().and_then(|c| c.downcast::<gtk::Box>().ok()).unwrap();
+        hbox.set_margin_start((row.depth() as i32) * 18);
+        let toggle = hbox
+            .first_child()
+            .and_then(|c| c.downcast::<gtk::Button>().ok())
+            .unwrap();
+        let image = toggle
+            .next_sibling()
+            .and_then(|c| c.downcast::<gtk::Image>().ok())
+            .unwrap();
+        let label = image
+            .next_sibling()
+            .and_then(|c| c.downcast::<gtk::Label>().ok())
+            .unwrap();
+        let cell_ptr = unsafe {
+            hbox.data::<Rc<RefCell<Option<gtk::TreeListRow>>>>("patina-row-cell")
+        };
+        let cell = unsafe { (*cell_ptr.unwrap().as_ptr()).clone() };
+        *cell.borrow_mut() = Some(row.clone());
+        if row.is_expandable() {
+            toggle.set_visible(true);
+            let toggle_icon = toggle
+                .child()
+                .and_then(|c| c.downcast::<gtk::Image>().ok())
+                .unwrap();
+            toggle_icon.set_icon_name(Some(if row.is_expanded() {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            }));
+        } else {
+            toggle.set_visible(false);
+        }
         label.set_text(&tag.label());
-        let image = hbox.first_child().and_then(|c| c.downcast::<gtk::Image>().ok()).unwrap();
         image.set_icon_name(Some(if tag.is_all() {
             "star-symbolic"
         } else {
             "folder-symbolic"
         }));
-        unsafe { item.child().unwrap().set_data::<u32>("patina-position", item.position()) };
+        unsafe { hbox.set_data::<u32>("patina-position", item.position()) };
     });
     let sidebar_list = gtk::ListView::new(Some(sidebar_selection.clone()), Some(sidebar_factory));
     sidebar_list.add_css_class("navigation-sidebar");
