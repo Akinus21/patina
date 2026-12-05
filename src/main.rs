@@ -15,6 +15,7 @@ use gtk::subclass::prelude::ObjectSubclassExt;
 use gtk::{gio, glib};
 use adw::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -30,7 +31,8 @@ mod tag_object {
         pub label: RefCell<String>,
         pub full_path: RefCell<String>,
         pub is_all: Cell<bool>,
-        pub children: RefCell<Option<gio::ListStore>>,
+        pub depth: Cell<u32>,
+        pub children: RefCell<Vec<super::TagObject>>,
     }
 
     #[glib::object_subclass]
@@ -47,12 +49,13 @@ glib::wrapper! {
 }
 
 impl TagObject {
-    pub fn new(label: &str, full_path: &str, is_all: bool, children: Option<gio::ListStore>) -> Self {
+    pub fn new(label: &str, full_path: &str, is_all: bool, depth: u32, children: Vec<TagObject>) -> Self {
         let obj: Self = glib::Object::new();
         let imp = tag_object::TagObject::from_obj(&obj);
         *imp.label.borrow_mut() = label.to_string();
         *imp.full_path.borrow_mut() = full_path.to_string();
         imp.is_all.set(is_all);
+        imp.depth.set(depth);
         *imp.children.borrow_mut() = children;
         obj
     }
@@ -65,7 +68,10 @@ impl TagObject {
     pub fn is_all(&self) -> bool {
         tag_object::TagObject::from_obj(self).is_all.get()
     }
-    pub fn children(&self) -> Option<gio::ListStore> {
+    pub fn depth(&self) -> u32 {
+        tag_object::TagObject::from_obj(self).depth.get()
+    }
+    pub fn children(&self) -> Vec<TagObject> {
         tag_object::TagObject::from_obj(self).children.borrow().clone()
     }
 }
@@ -120,8 +126,13 @@ impl FileObject {
 struct Ui {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
-    sidebar_list: gtk::ListView,
-    sidebar_root: gio::ListStore,
+    sidebar_list: gtk::ListBox,
+    /// TagObjects parallel to the sidebar ListBox rows.
+    sidebar_rows: RefCell<Vec<TagObject>>,
+    /// full_paths of tags whose children are shown in the sidebar.
+    expanded_tags: RefCell<HashSet<String>>,
+    /// Set while rebuild_sidebar runs, to mute the row-selected handler.
+    rebuilding_sidebar: Cell<bool>,
     grid: gtk::GridView,
     file_store: gio::ListStore,
     selection: gtk::SingleSelection,
@@ -152,31 +163,105 @@ fn main() {
 // Data loading
 // ---------------------------------------------------------------------------
 
-fn build_tag_store() -> gio::ListStore {
-    let root = gio::ListStore::new::<TagObject>();
-    root.append(&TagObject::new("All Files", "", true, None));
+fn tag_object_from_node(node: &db::TagNode, depth: u32) -> TagObject {
+    let children = node
+        .children
+        .iter()
+        .map(|child| tag_object_from_node(child, depth + 1))
+        .collect();
+    TagObject::new(&node.label, &node.full_path, false, depth, children)
+}
+
+/// The sidebar is a flat gtk::ListBox, not a ListView/TreeListModel: on
+/// GTK 4.22 the virtualized list stack collapsed every row after the
+/// first to a few pixels. Flatten the tag tree into visible rows —
+/// children appear only under expanded parents.
+fn collect_tag_rows(expanded: &HashSet<String>) -> Vec<TagObject> {
+    fn walk(tag: &TagObject, expanded: &HashSet<String>, out: &mut Vec<TagObject>) {
+        out.push(tag.clone());
+        if expanded.contains(&tag.full_path()) {
+            for child in tag.children() {
+                walk(&child, expanded, out);
+            }
+        }
+    }
+    let mut rows = vec![TagObject::new("All Files", "", true, 0, Vec::new())];
     if let Ok(conn) = db::open_ro() {
         if let Ok(tags) = db::all_tags(&conn) {
             let names: Vec<String> = tags.into_iter().map(|(_, n, _)| n).collect();
             for node in db::build_tree(&names) {
-                root.append(&tag_object_from_node(&node));
+                let tag = tag_object_from_node(&node, 0);
+                walk(&tag, expanded, &mut rows);
             }
         }
     }
-    root
+    rows
 }
 
-fn tag_object_from_node(node: &db::TagNode) -> TagObject {
-    let children = if node.children.is_empty() {
-        None
-    } else {
-        let store = gio::ListStore::new::<TagObject>();
-        for child in &node.children {
-            store.append(&tag_object_from_node(child));
+/// Rebuild the sidebar ListBox from the DB, preserving the selection.
+fn rebuild_sidebar(ui: &Rc<Ui>) {
+    ui.rebuilding_sidebar.set(true);
+    while let Some(child) = ui.sidebar_list.first_child() {
+        ui.sidebar_list.remove(&child);
+    }
+    let rows = collect_tag_rows(&ui.expanded_tags.borrow());
+    for tag in &rows {
+        let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        hbox.set_height_request(36);
+        hbox.set_margin_start((tag.depth() as i32) * 18 + 6);
+        hbox.set_margin_end(6);
+        if !tag.children().is_empty() {
+            let expanded = ui.expanded_tags.borrow().contains(&tag.full_path());
+            let toggle = gtk::Button::new();
+            toggle.add_css_class("flat");
+            toggle.set_focusable(false);
+            toggle.set_valign(gtk::Align::Center);
+            toggle.set_child(Some(&gtk::Image::from_icon_name(if expanded {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            })));
+            let ui2 = ui.clone();
+            let path = tag.full_path();
+            toggle.connect_clicked(move |_| {
+                {
+                    let mut set = ui2.expanded_tags.borrow_mut();
+                    if !set.remove(&path) {
+                        set.insert(path.clone());
+                    }
+                }
+                rebuild_sidebar(&ui2);
+            });
+            hbox.append(&toggle);
         }
-        Some(store)
+        let image = gtk::Image::from_icon_name(if tag.is_all() {
+            "star-symbolic"
+        } else {
+            "folder-symbolic"
+        });
+        image.set_valign(gtk::Align::Center);
+        let label = gtk::Label::new(Some(&tag.label()));
+        label.set_halign(gtk::Align::Start);
+        label.set_valign(gtk::Align::Center);
+        hbox.append(&image);
+        hbox.append(&label);
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&hbox));
+        ui.sidebar_list.append(&row);
+    }
+    // Restore the selection to the tag being browsed.
+    let current = ui.current_tag.borrow().clone();
+    let select_idx = match &current {
+        None => Some(0),
+        Some(path) => rows.iter().position(|t| &t.full_path() == path).map(|i| i as i32),
     };
-    TagObject::new(&node.label, &node.full_path, false, children)
+    if let Some(idx) = select_idx {
+        if let Some(row) = ui.sidebar_list.row_at_index(idx) {
+            ui.sidebar_list.select_row(Some(&row));
+        }
+    }
+    *ui.sidebar_rows.borrow_mut() = rows;
+    ui.rebuilding_sidebar.set(false);
 }
 
 fn fill_files(ui: &Rc<Ui>, paths: &[String]) {
@@ -213,12 +298,7 @@ fn show_tag(ui: &Rc<Ui>, tag: Option<String>) {
 
 fn refresh_all(ui: &Rc<Ui>) {
     let current = ui.current_tag.borrow().clone();
-    let fresh_root = build_tag_store();
-    ui.sidebar_root.remove_all();
-    while let Some(item) = fresh_root.item(0) {
-        ui.sidebar_root.append(&item);
-        fresh_root.remove(0);
-    }
+    rebuild_sidebar(ui);
     if !ui.searching.get() {
         show_tag(ui, current);
     }
@@ -391,106 +471,8 @@ fn build_ui(app: &adw::Application) {
     header.set_title_widget(Some(&search));
 
     // --- sidebar ----------------------------------------------------
-    let sidebar_root = build_tag_store();
-    let tree_model = gtk::TreeListModel::new(sidebar_root.clone(), false, false, |item| {
-        item.downcast_ref::<TagObject>()
-            .and_then(|tag| tag.children())
-            .map(|store| store.upcast::<gio::ListModel>())
-    });
-    let sidebar_selection = gtk::SingleSelection::new(Some(tree_model.clone()));
-    let sidebar_factory = gtk::SignalListItemFactory::new();
-    // The sidebar rows are hand-built (indent + disclosure button + icon +
-    // label) rather than a gtk::TreeExpander: on GTK 4.22 (Fedora 44) the
-    // TreeExpander's rows collapsed to a few pixels tall, clipping the tag
-    // names, while plain widgets measure correctly on every GTK version.
-    sidebar_factory.connect_setup(|_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        hbox.set_height_request(36);
-        let toggle = gtk::Button::new();
-        toggle.add_css_class("flat");
-        toggle.set_focusable(false);
-        toggle.set_valign(gtk::Align::Center);
-        let toggle_icon = gtk::Image::from_icon_name("pan-end-symbolic");
-        toggle.set_child(Some(&toggle_icon));
-        let image = gtk::Image::from_icon_name("folder-symbolic");
-        image.set_valign(gtk::Align::Center);
-        let label = gtk::Label::new(None);
-        label.set_halign(gtk::Align::Start);
-        label.set_valign(gtk::Align::Center);
-        hbox.append(&toggle);
-        hbox.append(&image);
-        hbox.append(&label);
-        // The toggle acts on whichever row the recycled item is currently
-        // bound to; bind keeps this cell current.
-        let cell: Rc<RefCell<Option<gtk::TreeListRow>>> = Rc::new(RefCell::new(None));
-        let click_cell = cell.clone();
-        let click_icon = toggle_icon.clone();
-        toggle.connect_clicked(move |_| {
-            if let Some(row) = click_cell.borrow().as_ref() {
-                let expanded = !row.is_expanded();
-                row.set_expanded(expanded);
-                click_icon.set_icon_name(Some(if expanded {
-                    "pan-down-symbolic"
-                } else {
-                    "pan-end-symbolic"
-                }));
-            }
-        });
-        unsafe {
-            hbox.set_data::<Rc<RefCell<Option<gtk::TreeListRow>>>>("patina-row-cell", cell)
-        };
-        item.set_child(Some(&hbox));
-    });
-    sidebar_factory.connect_bind(|_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        let row = item
-            .item()
-            .and_then(|o| o.downcast::<gtk::TreeListRow>().ok())
-            .unwrap();
-        let tag = row.item().and_then(|o| o.downcast::<TagObject>().ok()).unwrap();
-        let hbox = item.child().and_then(|c| c.downcast::<gtk::Box>().ok()).unwrap();
-        hbox.set_margin_start((row.depth() as i32) * 18);
-        let toggle = hbox
-            .first_child()
-            .and_then(|c| c.downcast::<gtk::Button>().ok())
-            .unwrap();
-        let image = toggle
-            .next_sibling()
-            .and_then(|c| c.downcast::<gtk::Image>().ok())
-            .unwrap();
-        let label = image
-            .next_sibling()
-            .and_then(|c| c.downcast::<gtk::Label>().ok())
-            .unwrap();
-        let cell_ptr = unsafe {
-            hbox.data::<Rc<RefCell<Option<gtk::TreeListRow>>>>("patina-row-cell")
-        };
-        let cell = unsafe { (*cell_ptr.unwrap().as_ptr()).clone() };
-        *cell.borrow_mut() = Some(row.clone());
-        if row.is_expandable() {
-            toggle.set_visible(true);
-            let toggle_icon = toggle
-                .child()
-                .and_then(|c| c.downcast::<gtk::Image>().ok())
-                .unwrap();
-            toggle_icon.set_icon_name(Some(if row.is_expanded() {
-                "pan-down-symbolic"
-            } else {
-                "pan-end-symbolic"
-            }));
-        } else {
-            toggle.set_visible(false);
-        }
-        label.set_text(&tag.label());
-        image.set_icon_name(Some(if tag.is_all() {
-            "star-symbolic"
-        } else {
-            "folder-symbolic"
-        }));
-        unsafe { hbox.set_data::<u32>("patina-position", item.position()) };
-    });
-    let sidebar_list = gtk::ListView::new(Some(sidebar_selection.clone()), Some(sidebar_factory));
+    let sidebar_list = gtk::ListBox::new();
+    sidebar_list.set_selection_mode(gtk::SelectionMode::Single);
     sidebar_list.add_css_class("navigation-sidebar");
     let sidebar_scroll = gtk::ScrolledWindow::builder()
         .child(&sidebar_list)
@@ -599,7 +581,9 @@ fn build_ui(app: &adw::Application) {
         window: window.clone(),
         toasts,
         sidebar_list: sidebar_list.clone(),
-        sidebar_root,
+        sidebar_rows: RefCell::new(Vec::new()),
+        expanded_tags: RefCell::new(HashSet::new()),
+        rebuilding_sidebar: Cell::new(false),
         grid: grid.clone(),
         file_store,
         selection: selection.clone(),
@@ -610,7 +594,7 @@ fn build_ui(app: &adw::Application) {
         searching: Cell::new(false),
         context_tag: RefCell::new(None),
     });
-    wire_events(&ui, &sidebar_selection, new_tag_btn, add_files_btn, new_file_btn, refresh_btn);
+    wire_events(&ui, new_tag_btn, add_files_btn, new_file_btn, refresh_btn);
     refresh_all(&ui);
     window.present();
 }
@@ -651,7 +635,6 @@ fn untag_selected(ui: &Rc<Ui>) {
 
 fn wire_events(
     ui: &Rc<Ui>,
-    sidebar_selection: &gtk::SingleSelection,
     new_tag_btn: gtk::Button,
     add_files_btn: gtk::Button,
     new_file_btn: gtk::Button,
@@ -660,18 +643,19 @@ fn wire_events(
     // Sidebar selection → show that tag's files.
     {
         let ui = ui.clone();
-        sidebar_selection.connect_selection_changed(move |sel, _, _| {
-            if let Some(item) = sel.selected_item() {
-                if let Ok(row) = item.downcast::<gtk::TreeListRow>() {
-                    if let Some(obj) = row.item() {
-                        if let Ok(tag) = obj.downcast::<TagObject>() {
-                            if tag.is_all() {
-                                show_tag(&ui, None);
-                            } else {
-                                show_tag(&ui, Some(tag.full_path()));
-                            }
-                        }
-                    }
+        let list = ui.sidebar_list.clone();
+        list.connect_row_selected(move |_, row| {
+            if ui.rebuilding_sidebar.get() {
+                return;
+            }
+            let Some(row) = row else { return };
+            let idx = row.index();
+            let tag = ui.sidebar_rows.borrow().get(idx as usize).cloned();
+            if let Some(tag) = tag {
+                if tag.is_all() {
+                    show_tag(&ui, None);
+                } else {
+                    show_tag(&ui, Some(tag.full_path()));
                 }
             }
         });
@@ -764,7 +748,7 @@ fn wire_events(
         grid.add_controller(gesture);
     }
 
-    // Right-click on the tag tree.
+    // Right-click on the tag list.
     {
         let ui = ui.clone();
         let gesture = gtk::GestureClick::new();
@@ -772,21 +756,15 @@ fn wire_events(
         let list = ui.sidebar_list.clone();
         let list_in = list.clone();
         gesture.connect_pressed(move |_, _, x, y| {
-            if let Some(pos) = child_position_at(list_in.upcast_ref(), x, y) {
-                if let Some(model) = list_in.model() {
-                    if let Some(item) = model.item(pos) {
-                        if let Ok(row) = item.downcast::<gtk::TreeListRow>() {
-                            if let Some(obj) = row.item() {
-                                if let Ok(tag) = obj.downcast::<TagObject>() {
-                                    if !tag.is_all() {
-                                        *ui.context_tag.borrow_mut() = Some(tag.full_path());
-                                        let menu = gio::Menu::new();
-                                        menu.append(Some("Delete Tag"), Some("win.delete-tag"));
-                                        popup_menu(list_in.upcast_ref(), &menu, x, y);
-                                    }
-                                }
-                            }
-                        }
+            if let Some(row) = list_in.row_at_y(y as i32) {
+                let idx = row.index();
+                let tag = ui.sidebar_rows.borrow().get(idx as usize).cloned();
+                if let Some(tag) = tag {
+                    if !tag.is_all() {
+                        *ui.context_tag.borrow_mut() = Some(tag.full_path());
+                        let menu = gio::Menu::new();
+                        menu.append(Some("Delete Tag"), Some("win.delete-tag"));
+                        popup_menu(list_in.upcast_ref(), &menu, x, y);
                     }
                 }
             }
