@@ -637,7 +637,7 @@ fn build_ui(app: &adw::Application) {
                     a.height(),
                     a.x(),
                     a.y(),
-                    w.vexpand()
+                    w.property::<bool>("vexpand")
                 ));
                 match w.parent() {
                     Some(p) => w = p,
