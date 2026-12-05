@@ -627,7 +627,7 @@ fn build_ui(app: &adw::Application) {
                 row = r.next_sibling();
             }
             out.push_str("=== PATINA ANCESTOR DUMP ===\n");
-            let mut w = ui.sidebar_list.upcast::<gtk::Widget>();
+            let mut w = ui.sidebar_list.clone().upcast::<gtk::Widget>();
             loop {
                 let a = w.allocation();
                 out.push_str(&format!(
