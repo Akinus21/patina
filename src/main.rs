@@ -597,6 +597,38 @@ fn build_ui(app: &adw::Application) {
     wire_events(&ui, new_tag_btn, add_files_btn, new_file_btn, refresh_btn);
     refresh_all(&ui);
     window.present();
+
+    // Debug aid (PATINA_DEBUG_SIZES=1): dump the sidebar rows' real
+    // allocations shortly after the window is up.
+    if std::env::var_os("PATINA_DEBUG_SIZES").is_some() {
+        let ui = ui.clone();
+        glib::timeout_add_seconds_local_once(2, move || {
+            fn dump(w: &gtk::Widget, depth: usize, out: &mut String) {
+                let a = w.allocation();
+                out.push_str(&format!(
+                    "{}{} [{}x{} @ {},{}]\n",
+                    "  ".repeat(depth),
+                    w.type_().name(),
+                    a.width(),
+                    a.height(),
+                    a.x(),
+                    a.y()
+                ));
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    dump(&c, depth + 1, out);
+                    child = c.next_sibling();
+                }
+            }
+            let mut out = String::from("=== PATINA SIDEBAR DUMP ===\n");
+            let mut row = ui.sidebar_list.first_child();
+            while let Some(r) = row {
+                dump(&r, 0, &mut out);
+                row = r.next_sibling();
+            }
+            eprintln!("{out}");
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
