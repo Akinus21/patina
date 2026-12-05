@@ -403,9 +403,16 @@ fn build_ui(app: &adw::Application) {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let expander = gtk::TreeExpander::new();
         let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // GTK 4.22's list measuring can collapse TreeExpander rows whose
+        // content has no intrinsic height at setup time (the tag rows
+        // rendered a few pixels tall on Fedora's gtk4 4.22). Pin the row
+        // content height so rows can never collapse.
+        hbox.set_height_request(36);
         let image = gtk::Image::from_icon_name("folder-symbolic");
+        image.set_valign(gtk::Align::Center);
         let label = gtk::Label::new(None);
         label.set_halign(gtk::Align::Start);
+        label.set_valign(gtk::Align::Center);
         hbox.append(&image);
         hbox.append(&label);
         expander.set_child(Some(&hbox));
