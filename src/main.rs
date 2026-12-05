@@ -626,6 +626,24 @@ fn build_ui(app: &adw::Application) {
                 dump(&r, 0, &mut out);
                 row = r.next_sibling();
             }
+            out.push_str("=== PATINA ANCESTOR DUMP ===\n");
+            let mut w = ui.sidebar_list.upcast::<gtk::Widget>();
+            loop {
+                let a = w.allocation();
+                out.push_str(&format!(
+                    "{} [{}x{} @ {},{}] vexpand={}\n",
+                    w.type_().name(),
+                    a.width(),
+                    a.height(),
+                    a.x(),
+                    a.y(),
+                    w.vexpand()
+                ));
+                match w.parent() {
+                    Some(p) => w = p,
+                    None => break,
+                }
+            }
             eprintln!("{out}");
         });
     }
