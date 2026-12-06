@@ -874,29 +874,36 @@ impl FileChooserBackend {
                 Err(_) => "channel dropped",
             }
         );
-        // Unregister the Request object from a spawned task: doing it
-        // inline here keeps the method reply waiting on the object
-        // server lock, and the frontend round-trip stalls.
+        // Unregister the Request object from a separate task on the
+        // connection executor: doing it inline here keeps the method
+        // reply waiting on the object server, and tokio::spawn panics
+        // because zbus method handlers do not run inside a Tokio
+        // runtime context.
         {
-            let conn = conn.clone();
+            let conn_for_task = conn.clone();
             let handle_for_remove = handle_owned.clone();
-            tokio::spawn(async move {
-                match conn
-                    .object_server()
-                    .remove::<RequestIface, _>(&handle_for_remove)
-                    .await
-                {
-                    Ok(true) => {
-                        eprintln!("patina-portal: removed Request at {handle_for_remove}")
-                    }
-                    Ok(false) => {
-                        eprintln!("patina-portal: no Request to remove at {handle_for_remove}")
-                    }
-                    Err(e) => {
-                        eprintln!("patina-portal: cannot remove Request at {handle_for_remove}: {e}")
-                    }
-                }
-            });
+            conn.executor()
+                .spawn(
+                    async move {
+                        match conn_for_task
+                            .object_server()
+                            .remove::<RequestIface, _>(&handle_for_remove)
+                            .await
+                        {
+                            Ok(true) => {
+                                eprintln!("patina-portal: removed Request at {handle_for_remove}")
+                            }
+                            Ok(false) => eprintln!(
+                                "patina-portal: no Request to remove at {handle_for_remove}"
+                            ),
+                            Err(e) => eprintln!(
+                                "patina-portal: cannot remove Request at {handle_for_remove}: {e}"
+                            ),
+                        }
+                    },
+                    "patina-remove-request",
+                )
+                .detach();
         }
 
         match outcome {
