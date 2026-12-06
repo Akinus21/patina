@@ -794,8 +794,11 @@ fn refresh_all(ui: &Rc<Ui>) {
     if ui.searching.get() {
         return;
     }
-    // Folder mode wins over the tag being browsed.
-    if let Some(dir) = ui.current_dir.borrow().clone() {
+    // Folder mode wins over the tag being browsed. (Clone into a
+    // local first: a borrow in an if-let scrutinee would live for
+    // the whole block and show_dir borrows current_dir mutably.)
+    let dir = ui.current_dir.borrow().clone();
+    if let Some(dir) = dir {
         show_dir(ui, dir);
     } else {
         let current = ui.current_tag.borrow().clone();
@@ -1656,7 +1659,8 @@ fn wire_events(
         ui.search.connect_stop_search(move |entry| {
             let ui = &ui2;
             entry.set_text("");
-            if let Some(dir) = ui.current_dir.borrow().clone() {
+            let dir = ui.current_dir.borrow().clone();
+            if let Some(dir) = dir {
                 show_dir(&ui, dir);
             } else {
                 let current = ui.current_tag.borrow().clone();
