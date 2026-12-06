@@ -759,6 +759,7 @@ struct RequestState {
 
 impl RequestState {
     fn request_close(&self) {
+        eprintln!("patina-portal: Request.Close for {}", self.handle);
         let handle = self.handle.clone();
         glib::idle_add_once(move || close_chooser_window(&handle));
     }
@@ -851,6 +852,7 @@ impl FileChooserBackend {
         if let Err(e) = conn.object_server().at(&handle_owned, request).await {
             eprintln!("patina-portal: cannot export Request at {handle_owned}: {e}");
         }
+        eprintln!("patina-portal: dispatch {handle_owned}: request exported, posting UI job");
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let job = ChooserJob {
@@ -863,10 +865,39 @@ impl FileChooserBackend {
         glib::idle_add_once(move || show_chooser(job));
 
         let outcome = rx.await;
-        let _ = conn
-            .object_server()
-            .remove::<RequestIface, _>(&handle_owned)
-            .await;
+        eprintln!(
+            "patina-portal: dispatch {handle_owned}: outcome received: {}",
+            match &outcome {
+                Ok(Outcome::Success { .. }) => "success",
+                Ok(Outcome::Cancelled) => "cancelled",
+                Ok(Outcome::Error(_)) => "error",
+                Err(_) => "channel dropped",
+            }
+        );
+        // Unregister the Request object from a spawned task: doing it
+        // inline here keeps the method reply waiting on the object
+        // server lock, and the frontend round-trip stalls.
+        {
+            let conn = conn.clone();
+            let handle_for_remove = handle_owned.clone();
+            tokio::spawn(async move {
+                match conn
+                    .object_server()
+                    .remove::<RequestIface, _>(&handle_for_remove)
+                    .await
+                {
+                    Ok(true) => {
+                        eprintln!("patina-portal: removed Request at {handle_for_remove}")
+                    }
+                    Ok(false) => {
+                        eprintln!("patina-portal: no Request to remove at {handle_for_remove}")
+                    }
+                    Err(e) => {
+                        eprintln!("patina-portal: cannot remove Request at {handle_for_remove}: {e}")
+                    }
+                }
+            });
+        }
 
         match outcome {
             Ok(Outcome::Success {
@@ -952,8 +983,14 @@ thread_local! {
 
 fn close_chooser_window(handle: &str) {
     let window = CHOOSER_WINDOWS.with(|w| w.borrow().get(handle).and_then(|r| r.upgrade()));
-    if let Some(window) = window {
-        window.close();
+    match window {
+        Some(window) => {
+            eprintln!("patina-portal: closing chooser window for {handle}");
+            window.close();
+        }
+        None => {
+            eprintln!("patina-portal: no chooser window found for {handle}");
+        }
     }
 }
 
@@ -2094,8 +2131,10 @@ fn confirm_overwrite(ui: &Rc<ChooserUi>, target: gio::File) {
 
 fn finish(ui: &Rc<ChooserUi>, outcome: Outcome) {
     if ui.finished.get() {
+        eprintln!("patina-portal: finish for {} ignored (already finished)", ui.handle);
         return;
     }
+    eprintln!("patina-portal: finish for {}: sending outcome", ui.handle);
     ui.finished.set(true);
     if let Some(tx) = ui.respond.borrow_mut().take() {
         let _ = tx.send(outcome);

@@ -12,7 +12,7 @@ class Patina < Formula
     (share/"patina/portals").install "patina.portal"
     (share/"patina/dbus-services").install "org.freedesktop.impl.portal.desktop.patina.service"
     inreplace share/"patina/dbus-services/org.freedesktop.impl.portal.desktop.patina.service",
-              "@@EXEC@@", "#{bin}/patina-portal"
+              "@@EXEC@@", "#{opt_bin}/patina-portal"
   end
 
   test do
