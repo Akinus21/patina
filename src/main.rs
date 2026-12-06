@@ -85,6 +85,10 @@ mod file_object {
     pub struct FileObject {
         pub name: RefCell<String>,
         pub path: RefCell<String>,
+        /// File size in bytes: -1 = not stat'ed yet, -2 = missing/error.
+        pub size: Cell<i64>,
+        /// mtime as unix seconds; 0 = unknown. Set by ensure_stat().
+        pub modified: Cell<i64>,
     }
 
     #[glib::object_subclass]
@@ -110,6 +114,7 @@ impl FileObject {
             .unwrap_or_else(|| path.to_string());
         *imp.name.borrow_mut() = name;
         *imp.path.borrow_mut() = path.to_string();
+        imp.size.set(-1);
         obj
     }
     pub fn name(&self) -> String {
@@ -117,6 +122,41 @@ impl FileObject {
     }
     pub fn path(&self) -> String {
         file_object::FileObject::from_obj(self).path.borrow().clone()
+    }
+    /// Stat the file once and cache size/mtime on the object. Cheap to
+    /// call repeatedly; the list view calls it when a row is bound, so
+    /// only visible rows ever pay for it.
+    pub fn ensure_stat(&self) {
+        let imp = file_object::FileObject::from_obj(self);
+        if imp.size.get() != -1 {
+            return;
+        }
+        match std::fs::metadata(imp.path.borrow().as_str()) {
+            Ok(m) => {
+                imp.size.set(m.len() as i64);
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                imp.modified.set(mt);
+            }
+            Err(_) => {
+                imp.size.set(-2);
+                imp.modified.set(0);
+            }
+        }
+    }
+    /// True when the file is known to be missing (after ensure_stat).
+    pub fn is_missing(&self) -> bool {
+        file_object::FileObject::from_obj(self).size.get() == -2
+    }
+    pub fn size(&self) -> i64 {
+        file_object::FileObject::from_obj(self).size.get()
+    }
+    pub fn modified(&self) -> i64 {
+        file_object::FileObject::from_obj(self).modified.get()
     }
 }
 
@@ -135,8 +175,17 @@ struct Ui {
     /// Set while rebuild_sidebar runs, to mute the row-selected handler.
     rebuilding_sidebar: Cell<bool>,
     grid: gtk::GridView,
+    column_view: gtk::ColumnView,
     file_store: gio::ListStore,
     selection: gtk::SingleSelection,
+    list_selection: gtk::SingleSelection,
+    /// Active content view (icon grid or details list).
+    view: Cell<ViewMode>,
+    /// Grid icon size in px (one of ICON_STEPS); shared with the grid
+    /// item factory, which is built before Ui exists.
+    icon_size: Rc<Cell<u32>>,
+    /// Number of files currently in the store (drives the empty page).
+    file_count: Cell<usize>,
     content_title: gtk::Label,
     content_stack: gtk::Stack,
     search: gtk::SearchEntry,
@@ -246,6 +295,171 @@ fn icon_texture(name: &'static str, display: &gtk::gdk::Display) -> Option<gtk::
     });
     ICON_CACHE.with(|c| c.borrow_mut().insert(name, texture.clone()));
     texture
+}
+
+/// Paint `image` with the best icon for the file at `path`: a themed
+/// icon file loaded directly when one exists, else the GIO themed icon.
+fn paint_file_icon(image: &gtk::Image, path: &Path) {
+    for name in icon_names_for(path) {
+        if let Some(tex) = icon_texture(name, &image.display()) {
+            image.set_paintable(Some(&tex));
+            return;
+        }
+    }
+    let gfile = gio::File::for_path(path);
+    match gfile.query_info(
+        "standard::icon",
+        gio::FileQueryInfoFlags::NONE,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(info) => {
+            if let Some(icon) = info.icon() {
+                image.set_from_gicon(&icon);
+            }
+        }
+        Err(_) => image.set_icon_name(Some("text-x-generic-symbolic")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Views (icon grid / details list) and their persisted state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Grid,
+    List,
+}
+
+const ICON_STEPS: [u32; 5] = [32, 48, 64, 96, 128];
+
+fn view_state_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+                .unwrap_or_else(|| PathBuf::from(".local/state"))
+        });
+    base.join("patina").join("view-state")
+}
+
+fn load_view_state() -> (ViewMode, u32) {
+    let mut view = ViewMode::Grid;
+    let mut size = 48u32;
+    if let Ok(text) = std::fs::read_to_string(view_state_path()) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match (k.trim(), v.trim()) {
+                    ("view", "list") => view = ViewMode::List,
+                    ("view", "grid") => view = ViewMode::Grid,
+                    ("icon_size", n) => {
+                        if let Ok(n) = n.parse::<u32>() {
+                            if ICON_STEPS.contains(&n) {
+                                size = n;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (view, size)
+}
+
+fn save_view_state(view: ViewMode, icon_size: u32) {
+    let path = view_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = format!(
+        "view={}\nicon_size={}\n",
+        if view == ViewMode::List { "list" } else { "grid" },
+        icon_size
+    );
+    let _ = std::fs::write(path, text);
+}
+
+/// Short human type label for the details view, by extension.
+fn type_label(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => "PDF document",
+        "doc" | "docx" | "odt" | "rtf" | "xfdl" | "pages" | "wpd" => "Document",
+        "xls" | "xlsx" | "ods" | "csv" | "numbers" => "Spreadsheet",
+        "ppt" | "pptx" | "odp" | "key" => "Presentation",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff"
+        | "avif" | "heic" => "Image",
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "mpg" | "mpeg" | "m4v" | "wmv" => "Video",
+        "mp3" | "wav" | "flac" | "ogg" | "oga" | "m4a" | "opus" | "aac" => "Audio",
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "tgz" | "jar" => "Archive",
+        "html" | "htm" => "Web page",
+        "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "hpp" | "java" | "go"
+        | "rb" | "php" | "sh" | "bash" | "zsh" | "json" | "toml" | "yaml" | "yml" | "xml"
+        | "css" | "sql" | "lua" | "pl" | "r" => "Source code",
+        "ttf" | "otf" | "woff" | "woff2" => "Font",
+        "exe" | "msi" | "dmg" | "iso" | "img" | "bin" | "run" | "appimage" | "deb" | "rpm" => {
+            "Program"
+        }
+        "txt" | "md" | "rst" | "adoc" | "log" => "Text",
+        "" => "File",
+        _ => "File",
+    }
+}
+
+/// Build a text column for the details view. `f` formats the cell from
+/// the file (after ensure_stat, so size/mtime are available).
+fn text_column(
+    title: &str,
+    align_end: bool,
+    fixed_width: i32,
+    f: impl Fn(&FileObject) -> String + 'static,
+) -> gtk::ColumnViewColumn {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let label = gtk::Label::new(None);
+        label.set_halign(if align_end {
+            gtk::Align::End
+        } else {
+            gtk::Align::Start
+        });
+        label.set_margin_start(6);
+        label.set_margin_end(6);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let file = item
+            .item()
+            .and_then(|o| o.downcast::<FileObject>().ok())
+            .unwrap();
+        let label = item
+            .child()
+            .and_then(|c| c.downcast::<gtk::Label>().ok())
+            .unwrap();
+        file.ensure_stat();
+        label.set_text(&f(&file));
+        if file.is_missing() {
+            label.add_css_class("dim-label");
+        } else {
+            label.remove_css_class("dim-label");
+        }
+    });
+    let col = gtk::ColumnViewColumn::new(Some(title), Some(factory));
+    if fixed_width > 0 {
+        col.set_fixed_width(fixed_width);
+    }
+    col
+}
+
+fn timing_on() -> bool {
+    std::env::var_os("PATINA_TIMING").is_some()
 }
 
 fn toast(ui: &Rc<Ui>, msg: &str) {
@@ -366,19 +580,57 @@ fn rebuild_sidebar(ui: &Rc<Ui>) {
 }
 
 fn fill_files(ui: &Rc<Ui>, paths: &[String]) {
-    ui.file_store.remove_all();
-    for p in paths {
-        ui.file_store.append(&FileObject::new(p));
+    // Replace the store's contents with ONE splice. Appending 15k items
+    // one by one made the bound views process 15k items-changed signals
+    // and cost ~11s of CPU before the window could appear; a single
+    // splice is one signal for the whole batch.
+    let t = std::time::Instant::now();
+    let objects: Vec<FileObject> = paths.iter().map(|p| FileObject::new(p)).collect();
+    let old = ui.file_store.n_items();
+    ui.file_store.splice(0, old, &objects);
+    ui.file_count.set(paths.len());
+    update_content_page(ui);
+    if timing_on() {
+        eprintln!("[patina-timing] fill {} files: {:?}", paths.len(), t.elapsed());
     }
-    let has = !paths.is_empty();
-    ui.content_stack
-        .set_visible_child_name(if has { "files" } else { "empty" });
+}
+
+/// Show the stack page matching the current state: the empty page when
+/// there are no files, else the active view's page.
+fn update_content_page(ui: &Rc<Ui>) {
+    let name = if ui.file_count.get() == 0 {
+        "empty"
+    } else {
+        match ui.view.get() {
+            ViewMode::Grid => "grid",
+            ViewMode::List => "list",
+        }
+    };
+    ui.content_stack.set_visible_child_name(name);
+}
+
+/// Paths of the files currently in the store, in display order.
+fn store_paths(ui: &Rc<Ui>) -> Vec<String> {
+    (0..ui.file_store.n_items())
+        .filter_map(|i| ui.file_store.item(i))
+        .filter_map(|o| o.downcast::<FileObject>().ok())
+        .map(|f| f.path())
+        .collect()
 }
 
 fn show_tag(ui: &Rc<Ui>, tag: Option<String>) {
     ui.searching.set(false);
     let label = tag.clone().unwrap_or_else(|| "All Files".to_string());
-    match db::open_ro().and_then(|conn| db::files_for_tag(&conn, tag.as_deref())) {
+    let t = std::time::Instant::now();
+    let result = db::open_ro().and_then(|conn| db::files_for_tag(&conn, tag.as_deref()));
+    if timing_on() {
+        eprintln!(
+            "[patina-timing] query {:?}: {:?}",
+            label,
+            t.elapsed()
+        );
+    }
+    match result {
         Ok(paths) => {
             ui.content_title.set_text(&format!(
                 "{} — {} file{}",
@@ -545,6 +797,7 @@ fn popup_menu(parent: &gtk::Widget, menu: &gio::Menu, x: f64, y: f64) {
 // ---------------------------------------------------------------------------
 
 fn build_ui(app: &adw::Application) {
+    let (init_view, init_size) = load_view_state();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Patina")
@@ -566,6 +819,29 @@ fn build_ui(app: &adw::Application) {
     header.pack_start(&add_files_btn);
     header.pack_start(&new_file_btn);
     header.pack_end(&refresh_btn);
+    // View switcher (icon grid / details list) and grid icon zoom.
+    let view_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    view_box.add_css_class("linked");
+    let grid_btn = gtk::ToggleButton::new();
+    grid_btn.set_child(Some(&gtk::Image::from_icon_name("view-grid-symbolic")));
+    grid_btn.set_tooltip_text(Some("Icons View"));
+    let list_btn = gtk::ToggleButton::new();
+    list_btn.set_child(Some(&gtk::Image::from_icon_name("view-list-symbolic")));
+    list_btn.set_tooltip_text(Some("Details View"));
+    list_btn.set_group(Some(&grid_btn));
+    grid_btn.set_active(init_view == ViewMode::Grid);
+    list_btn.set_active(init_view == ViewMode::List);
+    view_box.append(&grid_btn);
+    view_box.append(&list_btn);
+    let zoom_out_btn = gtk::Button::from_icon_name("zoom-out-symbolic");
+    zoom_out_btn.set_tooltip_text(Some("Smaller Icons"));
+    let zoom_in_btn = gtk::Button::from_icon_name("zoom-in-symbolic");
+    zoom_in_btn.set_tooltip_text(Some("Larger Icons"));
+    zoom_out_btn.set_sensitive(init_view == ViewMode::Grid);
+    zoom_in_btn.set_sensitive(init_view == ViewMode::Grid);
+    header.pack_end(&view_box);
+    header.pack_end(&zoom_in_btn);
+    header.pack_end(&zoom_out_btn);
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Tag query, e.g. work and not archived"));
     search.set_width_chars(36);
@@ -598,6 +874,7 @@ fn build_ui(app: &adw::Application) {
     // --- content ----------------------------------------------------
     let file_store = gio::ListStore::new::<FileObject>();
     let selection = gtk::SingleSelection::new(Some(file_store.clone()));
+    let icon_size: Rc<Cell<u32>> = Rc::new(Cell::new(init_size));
     let grid_factory = gtk::SignalListItemFactory::new();
     grid_factory.connect_setup(|_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
@@ -619,37 +896,20 @@ fn build_ui(app: &adw::Application) {
         vbox.append(&label);
         item.set_child(Some(&vbox));
     });
-    grid_factory.connect_bind(|_, item| {
+    let icon_size_bind = icon_size.clone();
+    grid_factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let file = item.item().and_then(|o| o.downcast::<FileObject>().ok()).unwrap();
         let vbox = item.child().unwrap();
         let image = vbox.first_child().and_then(|c| c.downcast::<gtk::Image>().ok()).unwrap();
         let label = vbox.last_child().and_then(|c| c.downcast::<gtk::Label>().ok()).unwrap();
         label.set_text(&file.name());
+        let size = icon_size_bind.get();
+        image.set_pixel_size(size as i32);
+        vbox.set_size_request(size as i32 + 64, -1);
         let gfile = gio::File::for_path(file.path());
         let exists = gfile.query_exists(gio::Cancellable::NONE);
-        // Prefer an icon file loaded directly from the theme's folders
-        // (see the File icons section: the themed lookup returns
-        // image-missing for mimetypes on some systems). Fall back to the
-        // standard GIO themed icon when no file is found.
-        let mut painted = false;
-        for name in icon_names_for(Path::new(&file.path())) {
-            if let Some(tex) = icon_texture(name, &image.display()) {
-                image.set_paintable(Some(&tex));
-                painted = true;
-                break;
-            }
-        }
-        if !painted {
-            match gfile.query_info("standard::icon", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
-                Ok(info) => {
-                    if let Some(icon) = info.icon() {
-                        image.set_from_gicon(&icon);
-                    }
-                }
-                Err(_) => image.set_icon_name(Some("text-x-generic-symbolic")),
-            }
-        }
+        paint_file_icon(&image, Path::new(&file.path()));
         image.set_opacity(if exists { 1.0 } else { 0.45 });
         if exists {
             label.remove_css_class("dim-label");
@@ -662,13 +922,74 @@ fn build_ui(app: &adw::Application) {
     grid.set_max_columns(12);
     let grid_scroll = gtk::ScrolledWindow::builder().child(&grid).hexpand(true).vexpand(true).build();
 
+    // --- details list view (same store, own selection) ---------------
+    let list_selection = gtk::SingleSelection::new(Some(file_store.clone()));
+    let column_view = gtk::ColumnView::new(Some(list_selection.clone()));
+    column_view.set_show_row_separators(true);
+    column_view.set_show_column_separators(true);
+    let name_factory = gtk::SignalListItemFactory::new();
+    name_factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        hbox.set_margin_start(6);
+        let image = gtk::Image::new();
+        image.set_pixel_size(24);
+        let label = gtk::Label::new(None);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        hbox.append(&image);
+        hbox.append(&label);
+        item.set_child(Some(&hbox));
+    });
+    name_factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let file = item.item().and_then(|o| o.downcast::<FileObject>().ok()).unwrap();
+        let hbox = item.child().unwrap();
+        let image = hbox.first_child().and_then(|c| c.downcast::<gtk::Image>().ok()).unwrap();
+        let label = hbox.last_child().and_then(|c| c.downcast::<gtk::Label>().ok()).unwrap();
+        file.ensure_stat();
+        paint_file_icon(&image, Path::new(&file.path()));
+        label.set_text(&file.name());
+        if file.is_missing() {
+            label.add_css_class("dim-label");
+            image.set_opacity(0.45);
+        } else {
+            label.remove_css_class("dim-label");
+            image.set_opacity(1.0);
+        }
+    });
+    let name_col = gtk::ColumnViewColumn::new(Some("Name"), Some(name_factory));
+    name_col.set_expand(true);
+    column_view.append_column(&name_col);
+    column_view.append_column(&text_column("Size", true, 90, |f| {
+        if f.size() < 0 {
+            "—".to_string()
+        } else {
+            glib::format_size(f.size() as u64).to_string()
+        }
+    }));
+    column_view.append_column(&text_column("Modified", false, 160, |f| {
+        if f.modified() <= 0 {
+            "—".to_string()
+        } else {
+            glib::DateTime::from_unix_local(f.modified())
+                .and_then(|dt| dt.format("%Y-%m-%d %H:%M"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| "—".to_string())
+        }
+    }));
+    column_view.append_column(&text_column("Type", false, 150, |f| {
+        type_label(Path::new(&f.path())).to_string()
+    }));
+    let list_scroll = gtk::ScrolledWindow::builder().child(&column_view).hexpand(true).vexpand(true).build();
+
     let empty_page = adw::StatusPage::builder()
         .icon_name("folder-symbolic")
         .title("No Files")
         .description("Drop files here, or use Add Files, to tag them into this tag.")
         .build();
     let content_stack = gtk::Stack::new();
-    content_stack.add_named(&grid_scroll, Some("files"));
+    content_stack.add_named(&grid_scroll, Some("grid"));
+    content_stack.add_named(&list_scroll, Some("list"));
     content_stack.add_named(&empty_page, Some("empty"));
 
     let content_title = gtk::Label::new(Some("All Files"));
@@ -705,8 +1026,13 @@ fn build_ui(app: &adw::Application) {
         expanded_tags: RefCell::new(HashSet::new()),
         rebuilding_sidebar: Cell::new(false),
         grid: grid.clone(),
+        column_view: column_view.clone(),
         file_store,
         selection: selection.clone(),
+        list_selection: list_selection.clone(),
+        view: Cell::new(init_view),
+        icon_size: icon_size.clone(),
+        file_count: Cell::new(0),
         content_title,
         content_stack,
         search: search.clone(),
@@ -714,9 +1040,68 @@ fn build_ui(app: &adw::Application) {
         searching: Cell::new(false),
         context_tag: RefCell::new(None),
     });
+
+    // View switcher + icon zoom wiring.
+    {
+        let ui2 = ui.clone();
+        let zo = zoom_out_btn.clone();
+        let zi = zoom_in_btn.clone();
+        grid_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                ui2.view.set(ViewMode::Grid);
+                zo.set_sensitive(true);
+                zi.set_sensitive(true);
+                update_content_page(&ui2);
+                save_view_state(ui2.view.get(), ui2.icon_size.get());
+            }
+        });
+    }
+    {
+        let ui2 = ui.clone();
+        let zo = zoom_out_btn.clone();
+        let zi = zoom_in_btn.clone();
+        list_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                ui2.view.set(ViewMode::List);
+                zo.set_sensitive(false);
+                zi.set_sensitive(false);
+                update_content_page(&ui2);
+                save_view_state(ui2.view.get(), ui2.icon_size.get());
+            }
+        });
+    }
+    {
+        let ui2 = ui.clone();
+        zoom_in_btn.connect_clicked(move |_| {
+            let cur = ui2.icon_size.get();
+            if let Some(next) = ICON_STEPS.iter().copied().filter(|s| *s > cur).min() {
+                ui2.icon_size.set(next);
+                save_view_state(ui2.view.get(), next);
+                let paths = store_paths(&ui2);
+                fill_files(&ui2, &paths);
+            }
+        });
+    }
+    {
+        let ui2 = ui.clone();
+        zoom_out_btn.connect_clicked(move |_| {
+            let cur = ui2.icon_size.get();
+            if let Some(prev) = ICON_STEPS.iter().copied().filter(|s| *s < cur).max() {
+                ui2.icon_size.set(prev);
+                save_view_state(ui2.view.get(), prev);
+                let paths = store_paths(&ui2);
+                fill_files(&ui2, &paths);
+            }
+        });
+    }
+
     wire_events(&ui, new_tag_btn, add_files_btn, new_file_btn, refresh_btn);
-    refresh_all(&ui);
     window.present();
+    // Load the files AFTER the window is on screen: filling the model
+    // is the expensive part of startup, so run it from an idle callback
+    // and let the window appear immediately, populated a beat later.
+    let ui_idle = ui.clone();
+    glib::idle_add_local_once(move || refresh_all(&ui_idle));
 }
 
 // ---------------------------------------------------------------------------
@@ -729,6 +1114,10 @@ fn build_ui(app: &adw::Application) {
 /// folder means removing what put it there).
 fn untag_selected(ui: &Rc<Ui>) {
     let Some(file) = selected_file(ui) else { return };
+    untag_file_object(ui, &file);
+}
+
+fn untag_file_object(ui: &Rc<Ui>, file: &FileObject) {
     let Some(tag) = current_real_tag(ui) else {
         toast(ui, "Select a tag first — in All Files or search results there is no folder to remove from.");
         return;
@@ -906,6 +1295,38 @@ fn wire_events(
             }
         });
         grid.add_controller(key);
+    }
+
+    // Details list: double-click opens the file; Delete untags the
+    // list's selection.
+    {
+        let ui = ui.clone();
+        let cv = ui.column_view.clone();
+        cv.connect_activate(move |_, position| {
+            if let Some(obj) = ui.list_selection.item(position) {
+                if let Ok(file) = obj.downcast::<FileObject>() {
+                    open_file(&ui, &file);
+                }
+            }
+        });
+    }
+    {
+        let ui = ui.clone();
+        let list = ui.column_view.clone();
+        let key = gtk::EventControllerKey::new();
+        key.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk::gdk::Key::Delete {
+                if let Some(obj) = ui.list_selection.selected_item() {
+                    if let Ok(file) = obj.downcast::<FileObject>() {
+                        untag_file_object(&ui, &file);
+                    }
+                }
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        list.add_controller(key);
     }
 
     // Drag & drop files in → tag them.
