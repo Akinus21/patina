@@ -184,6 +184,8 @@ struct Ui {
     /// Grid icon size in px (one of ICON_STEPS); shared with the grid
     /// item factory, which is built before Ui exists.
     icon_size: Rc<Cell<u32>>,
+    /// Picture previews on/off; shared with the item factories.
+    previews: Rc<Cell<bool>>,
     /// Number of files currently in the store (drives the empty page).
     file_count: Cell<usize>,
     content_title: gtk::Label,
@@ -297,6 +299,52 @@ fn icon_texture(name: &'static str, display: &gtk::gdk::Display) -> Option<gtk::
     texture
 }
 
+thread_local! {
+    /// Decoded picture thumbnails, cached per path (None = not
+    /// decodable, don't retry). Only files actually bound into a view
+    /// are ever loaded.
+    static THUMB_CACHE: RefCell<HashMap<String, Option<gtk::gdk::Texture>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn is_image_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff"
+            | "avif" | "heic"
+    )
+}
+
+/// Load the picture itself as a texture (at most 256px), cached.
+fn thumbnail_texture(path: &Path) -> Option<gtk::gdk::Texture> {
+    let key = path.to_string_lossy().to_string();
+    if let Some(hit) = THUMB_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let tex = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 256, 256, true)
+        .ok()
+        .map(|pb| gtk::gdk::Texture::for_pixbuf(&pb));
+    THUMB_CACHE.with(|c| c.borrow_mut().insert(key, tex.clone()));
+    tex
+}
+
+/// Paint `image` for `path`, using the picture's own thumbnail when
+/// previews are on and the file is a picture; the generic icon
+/// otherwise (and as fallback for undecodable pictures).
+fn paint_file_icon_or_preview(image: &gtk::Image, path: &Path, previews: bool) {
+    if previews && is_image_file(path) {
+        if let Some(tex) = thumbnail_texture(path) {
+            image.set_paintable(Some(&tex));
+            return;
+        }
+    }
+    paint_file_icon(image, path);
+}
+
 /// Paint `image` with the best icon for the file at `path`: a themed
 /// icon file loaded directly when one exists, else the GIO themed icon.
 fn paint_file_icon(image: &gtk::Image, path: &Path) {
@@ -344,15 +392,18 @@ fn view_state_path() -> PathBuf {
     base.join("patina").join("view-state")
 }
 
-fn load_view_state() -> (ViewMode, u32) {
+fn load_view_state() -> (ViewMode, u32, bool) {
     let mut view = ViewMode::Grid;
     let mut size = 48u32;
+    let mut previews = true;
     if let Ok(text) = std::fs::read_to_string(view_state_path()) {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match (k.trim(), v.trim()) {
                     ("view", "list") => view = ViewMode::List,
                     ("view", "grid") => view = ViewMode::Grid,
+                    ("previews", "off") => previews = false,
+                    ("previews", "on") => previews = true,
                     ("icon_size", n) => {
                         if let Ok(n) = n.parse::<u32>() {
                             if ICON_STEPS.contains(&n) {
@@ -365,18 +416,19 @@ fn load_view_state() -> (ViewMode, u32) {
             }
         }
     }
-    (view, size)
+    (view, size, previews)
 }
 
-fn save_view_state(view: ViewMode, icon_size: u32) {
+fn save_view_state(view: ViewMode, icon_size: u32, previews: bool) {
     let path = view_state_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let text = format!(
-        "view={}\nicon_size={}\n",
+        "view={}\nicon_size={}\npreviews={}\n",
         if view == ViewMode::List { "list" } else { "grid" },
-        icon_size
+        icon_size,
+        if previews { "on" } else { "off" }
     );
     let _ = std::fs::write(path, text);
 }
@@ -455,6 +507,7 @@ fn text_column(
     if fixed_width > 0 {
         col.set_fixed_width(fixed_width);
     }
+    col.set_resizable(true);
     col
 }
 
@@ -797,7 +850,7 @@ fn popup_menu(parent: &gtk::Widget, menu: &gio::Menu, x: f64, y: f64) {
 // ---------------------------------------------------------------------------
 
 fn build_ui(app: &adw::Application) {
-    let (init_view, init_size) = load_view_state();
+    let (init_view, init_size, init_previews) = load_view_state();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Patina")
@@ -842,6 +895,11 @@ fn build_ui(app: &adw::Application) {
     header.pack_end(&view_box);
     header.pack_end(&zoom_in_btn);
     header.pack_end(&zoom_out_btn);
+    let preview_btn = gtk::ToggleButton::new();
+    preview_btn.set_child(Some(&gtk::Image::from_icon_name("image-x-generic-symbolic")));
+    preview_btn.set_tooltip_text(Some("Picture Previews"));
+    preview_btn.set_active(init_previews);
+    header.pack_end(&preview_btn);
     let search = gtk::SearchEntry::new();
     search.set_placeholder_text(Some("Tag query, e.g. work and not archived"));
     search.set_width_chars(36);
@@ -875,6 +933,7 @@ fn build_ui(app: &adw::Application) {
     let file_store = gio::ListStore::new::<FileObject>();
     let selection = gtk::SingleSelection::new(Some(file_store.clone()));
     let icon_size: Rc<Cell<u32>> = Rc::new(Cell::new(init_size));
+    let previews: Rc<Cell<bool>> = Rc::new(Cell::new(init_previews));
     let grid_factory = gtk::SignalListItemFactory::new();
     grid_factory.connect_setup(|_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
@@ -897,6 +956,7 @@ fn build_ui(app: &adw::Application) {
         item.set_child(Some(&vbox));
     });
     let icon_size_bind = icon_size.clone();
+    let previews_bind = previews.clone();
     grid_factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let file = item.item().and_then(|o| o.downcast::<FileObject>().ok()).unwrap();
@@ -909,7 +969,7 @@ fn build_ui(app: &adw::Application) {
         vbox.set_size_request(size as i32 + 64, -1);
         let gfile = gio::File::for_path(file.path());
         let exists = gfile.query_exists(gio::Cancellable::NONE);
-        paint_file_icon(&image, Path::new(&file.path()));
+        paint_file_icon_or_preview(&image, Path::new(&file.path()), previews_bind.get());
         image.set_opacity(if exists { 1.0 } else { 0.45 });
         if exists {
             label.remove_css_class("dim-label");
@@ -940,14 +1000,15 @@ fn build_ui(app: &adw::Application) {
         hbox.append(&label);
         item.set_child(Some(&hbox));
     });
-    name_factory.connect_bind(|_, item| {
+    let previews_name = previews.clone();
+    name_factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let file = item.item().and_then(|o| o.downcast::<FileObject>().ok()).unwrap();
         let hbox = item.child().unwrap();
         let image = hbox.first_child().and_then(|c| c.downcast::<gtk::Image>().ok()).unwrap();
         let label = hbox.last_child().and_then(|c| c.downcast::<gtk::Label>().ok()).unwrap();
         file.ensure_stat();
-        paint_file_icon(&image, Path::new(&file.path()));
+        paint_file_icon_or_preview(&image, Path::new(&file.path()), previews_name.get());
         label.set_text(&file.name());
         if file.is_missing() {
             label.add_css_class("dim-label");
@@ -959,6 +1020,7 @@ fn build_ui(app: &adw::Application) {
     });
     let name_col = gtk::ColumnViewColumn::new(Some("Name"), Some(name_factory));
     name_col.set_expand(true);
+    name_col.set_resizable(true);
     column_view.append_column(&name_col);
     column_view.append_column(&text_column("Size", true, 90, |f| {
         if f.size() < 0 {
@@ -1032,6 +1094,7 @@ fn build_ui(app: &adw::Application) {
         list_selection: list_selection.clone(),
         view: Cell::new(init_view),
         icon_size: icon_size.clone(),
+        previews: previews.clone(),
         file_count: Cell::new(0),
         content_title,
         content_stack,
@@ -1052,7 +1115,7 @@ fn build_ui(app: &adw::Application) {
                 zo.set_sensitive(true);
                 zi.set_sensitive(true);
                 update_content_page(&ui2);
-                save_view_state(ui2.view.get(), ui2.icon_size.get());
+                save_view_state(ui2.view.get(), ui2.icon_size.get(), ui2.previews.get());
             }
         });
     }
@@ -1066,7 +1129,7 @@ fn build_ui(app: &adw::Application) {
                 zo.set_sensitive(false);
                 zi.set_sensitive(false);
                 update_content_page(&ui2);
-                save_view_state(ui2.view.get(), ui2.icon_size.get());
+                save_view_state(ui2.view.get(), ui2.icon_size.get(), ui2.previews.get());
             }
         });
     }
@@ -1076,7 +1139,7 @@ fn build_ui(app: &adw::Application) {
             let cur = ui2.icon_size.get();
             if let Some(next) = ICON_STEPS.iter().copied().filter(|s| *s > cur).min() {
                 ui2.icon_size.set(next);
-                save_view_state(ui2.view.get(), next);
+                save_view_state(ui2.view.get(), next, ui2.previews.get());
                 let paths = store_paths(&ui2);
                 fill_files(&ui2, &paths);
             }
@@ -1088,10 +1151,23 @@ fn build_ui(app: &adw::Application) {
             let cur = ui2.icon_size.get();
             if let Some(prev) = ICON_STEPS.iter().copied().filter(|s| *s < cur).max() {
                 ui2.icon_size.set(prev);
-                save_view_state(ui2.view.get(), prev);
+                save_view_state(ui2.view.get(), prev, ui2.previews.get());
                 let paths = store_paths(&ui2);
                 fill_files(&ui2, &paths);
             }
+        });
+    }
+
+    // Picture preview toggle: flip the flag and rebind so visible
+    // pictures swap between thumbnails and generic icons.
+    {
+        let ui2 = ui.clone();
+        preview_btn.connect_toggled(move |btn| {
+            let on = btn.is_active();
+            ui2.previews.set(on);
+            save_view_state(ui2.view.get(), ui2.icon_size.get(), on);
+            let paths = store_paths(&ui2);
+            fill_files(&ui2, &paths);
         });
     }
 
