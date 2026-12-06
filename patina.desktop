@@ -2,7 +2,7 @@
 Name=Patina
 Comment=Corten tag file browser
 Exec=patina %U
-Icon=folder
+Icon=patina
 Type=Application
 Categories=FileManager;Utility;
 MimeType=inode/directory;
