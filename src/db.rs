@@ -107,6 +107,34 @@ pub fn files_for_tag(conn: &Connection, tag: Option<&str>) -> Result<Vec<String>
     Ok(paths)
 }
 
+/// Every tagged file located under `dir`, recursively: the folder
+/// view Patina shows when it is handed a directory (e.g. as the
+/// default inode/directory handler). Paths in the DB are canonical
+/// (`/var/home/...`), and callers pass the canonical directory.
+pub fn files_under_dir(conn: &Connection, dir: &str) -> Result<Vec<String>, String> {
+    let dir = dir.trim_end_matches('/');
+    let escaped = dir
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("{}/%", escaped);
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT file_path FROM file_tags \
+             WHERE file_path LIKE ?1 ESCAPE '\\' \
+             ORDER BY file_path",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![pattern], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
 /// All tag names attached to one file.
 pub fn tags_for_file(conn: &Connection, file_path: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn

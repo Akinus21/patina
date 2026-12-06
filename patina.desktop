@@ -1,7 +1,8 @@
 [Desktop Entry]
 Name=Patina
 Comment=Corten tag file browser
-Exec=patina
+Exec=patina %U
 Icon=folder
 Type=Application
 Categories=FileManager;Utility;
+MimeType=inode/directory;

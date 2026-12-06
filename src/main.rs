@@ -194,6 +194,10 @@ struct Ui {
     /// None = All Files; Some(tag) = that tag. Meaningless while
     /// `searching` is true.
     current_tag: RefCell<Option<String>>,
+    /// Directory being browsed in folder mode, entered when Patina
+    /// is handed a folder (e.g. as the default inode/directory
+    /// handler). Takes precedence over `current_tag` in refresh_all.
+    current_dir: RefCell<Option<String>>,
     searching: Cell<bool>,
     /// Tag the sidebar context menu was opened on.
     context_tag: RefCell<Option<String>>,
@@ -522,9 +526,61 @@ fn toast(ui: &Rc<Ui>, msg: &str) {
 fn main() {
     let app = adw::Application::builder()
         .application_id("com.akinus21.patina")
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
-    app.connect_activate(build_ui);
+    // The UI is built once. Later invocations — including the
+    // command line a launcher forwards when Patina is already
+    // running (e.g. `gio open <folder>` with Patina as the default
+    // folder handler) — reuse it and just navigate.
+    let ui_slot: Rc<RefCell<Option<Rc<Ui>>>> = Rc::new(RefCell::new(None));
+    {
+        let ui_slot = ui_slot.clone();
+        app.connect_activate(move |app| {
+            let ui = ensure_ui(&ui_slot, app);
+            ui.window.present();
+        });
+    }
+    {
+        let ui_slot = ui_slot.clone();
+        app.connect_command_line(move |app, cmdline| {
+            let ui = ensure_ui(&ui_slot, app);
+            // First positional argument that resolves to an existing
+            // path wins; a file means "show the folder it lives in".
+            // for_commandline_arg accepts plain paths and file://
+            // URIs alike (desktop launchers pass URIs via %U).
+            let target = cmdline.arguments().into_iter().skip(1).find_map(|a| {
+                let p = gio::File::for_commandline_arg(&a).path()?;
+                if p.is_dir() {
+                    Some(p)
+                } else if p.is_file() {
+                    p.parent().map(|d| d.to_path_buf())
+                } else {
+                    None
+                }
+            });
+            if let Some(dir) = target {
+                // The DB stores canonical paths (/var/home/... on
+                // Fedora atomic), so canonicalize before querying.
+                if let Ok(canon) = dir.canonicalize() {
+                    if let Some(dir) = canon.to_str() {
+                        show_dir(&ui, dir.to_string());
+                    }
+                }
+            }
+            ui.window.present();
+            glib::ExitCode::SUCCESS
+        });
+    }
     app.run();
+}
+
+fn ensure_ui(slot: &Rc<RefCell<Option<Rc<Ui>>>>, app: &adw::Application) -> Rc<Ui> {
+    if let Some(ui) = slot.borrow().as_ref() {
+        return ui.clone();
+    }
+    let ui = build_ui(app);
+    *slot.borrow_mut() = Some(ui.clone());
+    ui
 }
 
 // ---------------------------------------------------------------------------
@@ -671,8 +727,39 @@ fn store_paths(ui: &Rc<Ui>) -> Vec<String> {
         .collect()
 }
 
+/// Folder mode: show every tagged file located under `dir`,
+/// recursively. Entered when Patina is handed a directory, e.g. as
+/// the default handler for inode/directory.
+fn show_dir(ui: &Rc<Ui>, dir: String) {
+    ui.searching.set(false);
+    *ui.current_tag.borrow_mut() = None;
+    let t = std::time::Instant::now();
+    let result = db::open_ro().and_then(|conn| db::files_under_dir(&conn, &dir));
+    if timing_on() {
+        eprintln!("[patina-timing] query dir {:?}: {:?}", dir, t.elapsed());
+    }
+    match result {
+        Ok(paths) => {
+            ui.content_title.set_text(&format!(
+                "{} — {} file{}",
+                dir,
+                paths.len(),
+                if paths.len() == 1 { "" } else { "s" }
+            ));
+            fill_files(ui, &paths);
+        }
+        Err(e) => {
+            ui.content_title.set_text(&dir);
+            toast(ui, &e);
+            fill_files(ui, &[]);
+        }
+    }
+    *ui.current_dir.borrow_mut() = Some(dir);
+}
+
 fn show_tag(ui: &Rc<Ui>, tag: Option<String>) {
     ui.searching.set(false);
+    *ui.current_dir.borrow_mut() = None;
     let label = tag.clone().unwrap_or_else(|| "All Files".to_string());
     let t = std::time::Instant::now();
     let result = db::open_ro().and_then(|conn| db::files_for_tag(&conn, tag.as_deref()));
@@ -703,9 +790,15 @@ fn show_tag(ui: &Rc<Ui>, tag: Option<String>) {
 }
 
 fn refresh_all(ui: &Rc<Ui>) {
-    let current = ui.current_tag.borrow().clone();
     rebuild_sidebar(ui);
-    if !ui.searching.get() {
+    if ui.searching.get() {
+        return;
+    }
+    // Folder mode wins over the tag being browsed.
+    if let Some(dir) = ui.current_dir.borrow().clone() {
+        show_dir(ui, dir);
+    } else {
+        let current = ui.current_tag.borrow().clone();
         show_tag(ui, current);
     }
 }
@@ -849,7 +942,7 @@ fn popup_menu(parent: &gtk::Widget, menu: &gio::Menu, x: f64, y: f64) {
 // UI construction
 // ---------------------------------------------------------------------------
 
-fn build_ui(app: &adw::Application) {
+fn build_ui(app: &adw::Application) -> Rc<Ui> {
     let (init_view, init_size, init_previews) = load_view_state();
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -1100,6 +1193,7 @@ fn build_ui(app: &adw::Application) {
         content_stack,
         search: search.clone(),
         current_tag: RefCell::new(None),
+        current_dir: RefCell::new(None),
         searching: Cell::new(false),
         context_tag: RefCell::new(None),
     });
@@ -1178,6 +1272,7 @@ fn build_ui(app: &adw::Application) {
     // and let the window appear immediately, populated a beat later.
     let ui_idle = ui.clone();
     glib::idle_add_local_once(move || refresh_all(&ui_idle));
+    ui
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,8 +1656,12 @@ fn wire_events(
         ui.search.connect_stop_search(move |entry| {
             let ui = &ui2;
             entry.set_text("");
-            let current = ui.current_tag.borrow().clone();
-            show_tag(&ui, current);
+            if let Some(dir) = ui.current_dir.borrow().clone() {
+                show_dir(&ui, dir);
+            } else {
+                let current = ui.current_tag.borrow().clone();
+                show_tag(&ui, current);
+            }
         });
     }
 }
