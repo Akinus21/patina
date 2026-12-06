@@ -15,7 +15,8 @@ use gtk::subclass::prelude::ObjectSubclassExt;
 use gtk::{gio, glib};
 use adw::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -145,6 +146,106 @@ struct Ui {
     searching: Cell<bool>,
     /// Tag the sidebar context menu was opened on.
     context_tag: RefCell<Option<String>>,
+}
+
+// ---------------------------------------------------------------------------
+// File icons
+// ---------------------------------------------------------------------------
+//
+// The host icon-theme lookup cannot be trusted for mimetype icons: on
+// Gabriel's machine (GTK 4.22 + the AKSprayPaint-generated Purple_Haze
+// theme) GtkIconTheme resolves only *-symbolic names and returns
+// image-missing for every mimetype icon, even though the theme ships
+// perfectly good SVGs (x-office-document, image-x-generic, ... all load
+// fine via GdkPixbuf). So Patina finds the icon FILES itself: it maps a
+// file to a generic icon name, searches the current theme's directories
+// on disk (then Adwaita, then hicolor), and renders the file directly.
+// If no file turns up it falls back to the normal GIO themed icon.
+
+/// Generic icon names to try for a file, best first, chosen by extension.
+fn icon_names_for(path: &Path) -> &'static [&'static str] {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => &["application-pdf", "x-office-document"],
+        "doc" | "docx" | "odt" | "rtf" | "xfdl" | "pages" | "wpd" => &["x-office-document"],
+        "xls" | "xlsx" | "ods" | "csv" | "numbers" => &["x-office-spreadsheet"],
+        "ppt" | "pptx" | "odp" | "key" => &["x-office-presentation"],
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff"
+        | "avif" | "heic" => &["image-x-generic"],
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "mpg" | "mpeg" | "m4v" | "wmv" => {
+            &["video-x-generic"]
+        }
+        "mp3" | "wav" | "flac" | "ogg" | "oga" | "m4a" | "opus" | "aac" => &["audio-x-generic"],
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "tgz" | "jar" => {
+            &["package-x-generic"]
+        }
+        "html" | "htm" => &["text-html", "text-x-generic"],
+        "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "hpp" | "java" | "go"
+        | "rb" | "php" | "sh" | "bash" | "zsh" | "json" | "toml" | "yaml" | "yml" | "xml"
+        | "css" | "sql" | "lua" | "pl" | "r" => &["text-x-script", "text-x-generic"],
+        "ttf" | "otf" | "woff" | "woff2" => &["font-x-generic"],
+        "exe" | "msi" | "dmg" | "iso" | "img" | "bin" | "run" | "appimage" | "deb" | "rpm" => {
+            &["application-x-executable", "application-x-generic"]
+        }
+        _ => &["application-x-generic", "text-x-generic"],
+    }
+}
+
+thread_local! {
+    static ICON_CACHE: RefCell<HashMap<&'static str, Option<gtk::gdk::Texture>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Load `name`'s icon file from the icon themes on disk, as a texture.
+/// Searches the active theme, then Adwaita, then hicolor, in the icon
+/// theme search path — the directories GtkIconTheme would use if its
+/// mimetype lookups worked.
+fn icon_texture(name: &'static str, display: &gtk::gdk::Display) -> Option<gtk::gdk::Texture> {
+    if let Some(hit) = ICON_CACHE.with(|c| c.borrow().get(name).cloned()) {
+        return hit;
+    }
+    let theme = gtk::IconTheme::for_display(display);
+    let mut themes: Vec<String> = Vec::new();
+    if let Some(t) = gtk::Settings::for_display(display).gtk_icon_theme_name() {
+        themes.push(t.to_string());
+    }
+    for extra in ["Adwaita", "hicolor"] {
+        if !themes.iter().any(|t| t == extra) {
+            themes.push(extra.to_string());
+        }
+    }
+    let subdirs = [
+        "scalable/mimetypes",
+        "scalable/places",
+        "scalable/apps",
+        "48x48/mimetypes",
+        "32x32/mimetypes",
+        "16x16/mimetypes",
+    ];
+    let mut found: Option<PathBuf> = None;
+    'outer: for base in theme.search_path() {
+        for theme_name in &themes {
+            for sub in subdirs {
+                for ext in ["svg", "png"] {
+                    let p = base.join(theme_name).join(sub).join(format!("{name}.{ext}"));
+                    if p.is_file() {
+                        found = Some(p);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let texture = found.and_then(|p| {
+        gtk::gdk_pixbuf::Pixbuf::from_file_at_size(p, 96, 96)
+            .ok()
+            .map(|pb| gtk::gdk::Texture::for_pixbuf(&pb))
+    });
+    ICON_CACHE.with(|c| c.borrow_mut().insert(name, texture.clone()));
+    texture
 }
 
 fn toast(ui: &Rc<Ui>, msg: &str) {
@@ -527,13 +628,27 @@ fn build_ui(app: &adw::Application) {
         label.set_text(&file.name());
         let gfile = gio::File::for_path(file.path());
         let exists = gfile.query_exists(gio::Cancellable::NONE);
-        match gfile.query_info("standard::icon", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
-            Ok(info) => {
-                if let Some(icon) = info.icon() {
-                    image.set_from_gicon(&icon);
-                }
+        // Prefer an icon file loaded directly from the theme's folders
+        // (see the File icons section: the themed lookup returns
+        // image-missing for mimetypes on some systems). Fall back to the
+        // standard GIO themed icon when no file is found.
+        let mut painted = false;
+        for name in icon_names_for(Path::new(&file.path())) {
+            if let Some(tex) = icon_texture(name, &image.display()) {
+                image.set_paintable(Some(&tex));
+                painted = true;
+                break;
             }
-            Err(_) => image.set_icon_name(Some("text-x-generic-symbolic")),
+        }
+        if !painted {
+            match gfile.query_info("standard::icon", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE) {
+                Ok(info) => {
+                    if let Some(icon) = info.icon() {
+                        image.set_from_gicon(&icon);
+                    }
+                }
+                Err(_) => image.set_icon_name(Some("text-x-generic-symbolic")),
+            }
         }
         image.set_opacity(if exists { 1.0 } else { 0.45 });
         if exists {
