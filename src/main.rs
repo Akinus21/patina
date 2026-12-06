@@ -1495,38 +1495,36 @@ fn wire_events(
         let ui = ui.clone();
         new_file_btn.connect_clicked(move |_| {
             let Some(tag) = current_real_tag(&ui) else {
-                toast(&ui, "Select a tag first, then create the file in it.");
+                toast(&ui, "Select a tag first, then save the file into it.");
                 return;
             };
+            // A real save dialog: pick the folder and file name with
+            // the standard GTK file chooser (it handles overwrite
+            // confirmation itself), then create the file if needed
+            // and tag it into the current tag.
+            let docs = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default()
+                .join("Documents");
+            let _ = std::fs::create_dir_all(&docs);
+            let dialog = gtk::FileDialog::builder()
+                .title("Save File")
+                .modal(true)
+                .initial_name("untitled.txt")
+                .build();
+            dialog.set_initial_folder(Some(&gio::File::for_path(&docs)));
             let ui2 = ui.clone();
-            prompt_dialog(
-                &ui,
-                "New File",
-                &["File name (created in ~/Documents)"],
-                "Create",
-                move |values| {
-                    let name = values.first().map(|s| s.trim().to_string()).unwrap_or_default();
-                    if name.is_empty() || name.contains('/') {
-                        toast(&ui2, "Give a plain file name, no slashes.");
+            dialog.save(Some(&ui.window), None::<&gio::Cancellable>, move |result| {
+                let Ok(file) = result else { return }; // dismissed
+                let Some(path) = file.path() else { return };
+                if !path.exists() {
+                    if let Err(e) = std::fs::File::create(&path) {
+                        toast(&ui2, &format!("Could not create file: {}", e));
                         return;
                     }
-                    let docs = std::env::var_os("HOME")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_default()
-                        .join("Documents");
-                    let _ = std::fs::create_dir_all(&docs);
-                    let path = docs.join(&name);
-                    if path.exists() {
-                        // Tag the existing file instead of clobbering it.
-                        tag_paths_into(&ui2, &tag, &[path.to_string_lossy().to_string()]);
-                        return;
-                    }
-                    match std::fs::File::create(&path) {
-                        Ok(_) => tag_paths_into(&ui2, &tag, &[path.to_string_lossy().to_string()]),
-                        Err(e) => toast(&ui2, &format!("Could not create file: {}", e)),
-                    }
-                },
-            );
+                }
+                tag_paths_into(&ui2, &tag, &[path.to_string_lossy().to_string()]);
+            });
         });
     }
     {
