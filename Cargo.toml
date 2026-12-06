@@ -9,6 +9,12 @@ license = "MIT"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
+# Only used by the patina-portal binary (xdg-desktop-portal FileChooser
+# backend). zbus runs on its own tokio thread; the GTK UI stays on the
+# main thread and the two are bridged through the glib main context.
+zbus = "5"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+serde = { version = "1", features = ["derive"] }
 
 [profile.release]
 lto = true

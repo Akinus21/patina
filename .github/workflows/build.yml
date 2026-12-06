@@ -53,17 +53,18 @@ jobs:
 
       - name: Verify binary
         run: |
-          BINARY="target/release/patina"
-          if [ ! -f "$BINARY" ]; then
-            echo "ERROR: Binary not found"
-            exit 1
-          fi
-          SIZE=$(stat -c%s "$BINARY")
-          echo "Binary size: $SIZE bytes"
-          if [ "$SIZE" -lt 100000 ]; then
-            echo "ERROR: Binary too small ($SIZE bytes)"
-            exit 1
-          fi
+          for BINARY in target/release/patina target/release/patina-portal; do
+            if [ ! -f "$BINARY" ]; then
+              echo "ERROR: Binary not found: $BINARY"
+              exit 1
+            fi
+            SIZE=$(stat -c%s "$BINARY")
+            echo "$BINARY size: $SIZE bytes"
+            if [ "$SIZE" -lt 100000 ]; then
+              echo "ERROR: Binary too small ($SIZE bytes)"
+              exit 1
+            fi
+          done
           echo "Build successful!"
 
       - name: Upload artifact
@@ -71,7 +72,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: patina-release
-          path: target/release/patina
+          path: |
+            target/release/patina
+            target/release/patina-portal
           if-no-files-found: error
           retention-days: 5
 
@@ -113,10 +116,13 @@ jobs:
 
           mkdir -p dist
           cp "$BINARY" dist/patina
+          cp target/release/patina-portal dist/patina-portal
           cp patina.desktop dist/patina.desktop
-          chmod +x dist/patina
+          cp patina.portal dist/patina.portal
+          cp org.freedesktop.impl.portal.desktop.patina.service dist/org.freedesktop.impl.portal.desktop.patina.service
+          chmod +x dist/patina dist/patina-portal
           ASSET="patina-linux-x86_64.tar.gz"
-          tar czf "$ASSET" -C dist patina patina.desktop
+          tar czf "$ASSET" -C dist patina patina.desktop patina-portal patina.portal org.freedesktop.impl.portal.desktop.patina.service
 
           SHA256=$(sha256sum "$ASSET" | awk '{print $1}')
           SIZE=$(stat -c%s "$ASSET")
