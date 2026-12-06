@@ -9,6 +9,8 @@
 
 mod backend;
 mod db;
+mod search;
+mod sortutil;
 
 use gtk::prelude::*;
 use gtk::subclass::prelude::ObjectSubclassExt;
@@ -177,6 +179,16 @@ struct Ui {
     grid: gtk::GridView,
     column_view: gtk::ColumnView,
     file_store: gio::ListStore,
+    /// The four sortable details columns, kept for identity-matching
+    /// against the column view sorter's primary sort column.
+    name_col: gtk::ColumnViewColumn,
+    size_col: gtk::ColumnViewColumn,
+    modified_col: gtk::ColumnViewColumn,
+    type_col: gtk::ColumnViewColumn,
+    /// Current sort column + direction, mirrored from the column
+    /// view sorter and persisted in the view-state file.
+    sort_key: Cell<sortutil::SortKey>,
+    sort_desc: Cell<bool>,
     selection: gtk::SingleSelection,
     list_selection: gtk::SingleSelection,
     /// Active content view (icon grid or details list).
@@ -396,10 +408,12 @@ fn view_state_path() -> PathBuf {
     base.join("patina").join("view-state")
 }
 
-fn load_view_state() -> (ViewMode, u32, bool) {
+fn load_view_state() -> (ViewMode, u32, bool, sortutil::SortKey, bool) {
     let mut view = ViewMode::Grid;
     let mut size = 48u32;
     let mut previews = true;
+    let mut sort = sortutil::SortKey::Name;
+    let mut sort_desc = false;
     if let Ok(text) = std::fs::read_to_string(view_state_path()) {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -408,6 +422,13 @@ fn load_view_state() -> (ViewMode, u32, bool) {
                     ("view", "grid") => view = ViewMode::Grid,
                     ("previews", "off") => previews = false,
                     ("previews", "on") => previews = true,
+                    ("sort_dir", "desc") => sort_desc = true,
+                    ("sort_dir", "asc") => sort_desc = false,
+                    ("sort", name) => {
+                        if let Some(key) = sortutil::SortKey::from_str(name) {
+                            sort = key;
+                        }
+                    }
                     ("icon_size", n) => {
                         if let Ok(n) = n.parse::<u32>() {
                             if ICON_STEPS.contains(&n) {
@@ -420,21 +441,58 @@ fn load_view_state() -> (ViewMode, u32, bool) {
             }
         }
     }
-    (view, size, previews)
+    (view, size, previews, sort, sort_desc)
 }
 
-fn save_view_state(view: ViewMode, icon_size: u32, previews: bool) {
+fn save_view_state(
+    view: ViewMode,
+    icon_size: u32,
+    previews: bool,
+    sort: sortutil::SortKey,
+    sort_desc: bool,
+) {
     let path = view_state_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let text = format!(
-        "view={}\nicon_size={}\npreviews={}\n",
+        "view={}\nicon_size={}\npreviews={}\nsort={}\nsort_dir={}\n",
         if view == ViewMode::List { "list" } else { "grid" },
         icon_size,
-        if previews { "on" } else { "off" }
+        if previews { "on" } else { "off" },
+        sort.as_str(),
+        if sort_desc { "desc" } else { "asc" }
     );
     let _ = std::fs::write(path, text);
+}
+
+/// Mirror the column view sorter's current primary sort into the
+/// Ui cells and the view-state file. Called whenever a header click
+/// changes the sort column or direction.
+fn persist_sort_from_sorter(ui: &Rc<Ui>, sorter: &gtk::ColumnViewSorter) {
+    if let Some(col) = sorter.primary_sort_column() {
+        let key = if col == ui.name_col {
+            sortutil::SortKey::Name
+        } else if col == ui.size_col {
+            sortutil::SortKey::Size
+        } else if col == ui.modified_col {
+            sortutil::SortKey::Modified
+        } else if col == ui.type_col {
+            sortutil::SortKey::Type
+        } else {
+            ui.sort_key.get()
+        };
+        ui.sort_key.set(key);
+    }
+    ui.sort_desc
+        .set(sorter.primary_sort_order() == gtk::SortType::Descending);
+    save_view_state(
+        ui.view.get(),
+        ui.icon_size.get(),
+        ui.previews.get(),
+        ui.sort_key.get(),
+        ui.sort_desc.get(),
+    );
 }
 
 /// Short human type label for the details view, by extension.
@@ -946,7 +1004,7 @@ fn popup_menu(parent: &gtk::Widget, menu: &gio::Menu, x: f64, y: f64) {
 // ---------------------------------------------------------------------------
 
 fn build_ui(app: &adw::Application) -> Rc<Ui> {
-    let (init_view, init_size, init_previews) = load_view_state();
+    let (init_view, init_size, init_previews, init_sort, init_sort_desc) = load_view_state();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Patina")
@@ -997,7 +1055,7 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
     preview_btn.set_active(init_previews);
     header.pack_end(&preview_btn);
     let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some("Tag query, e.g. work and not archived"));
+    search.set_placeholder_text(Some("Search files and tags — fuzzy, or a regex"));
     search.set_width_chars(36);
     header.set_title_widget(Some(&search));
 
@@ -1114,18 +1172,65 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
             image.set_opacity(1.0);
         }
     });
+    // Column sorters: ascending comparators only — the column view
+    // sorter applies the direction (a header click toggles it and
+    // shows the arrow). Name sorts naturally (file2 before file10,
+    // case-insensitive); Size and Modified compare the stat'ed
+    // values numerically/chronologically, never lexically.
+    let name_sorter = gtk::CustomSorter::new(|a, b| {
+        let (Some(fa), Some(fb)) = (a.downcast_ref::<FileObject>(), b.downcast_ref::<FileObject>())
+        else {
+            return gtk::Ordering::Equal;
+        };
+        sortutil::natural_cmp(&fa.name(), &fb.name())
+            .then_with(|| sortutil::natural_cmp(&fa.path(), &fb.path()))
+            .into()
+    });
+    let size_sorter = gtk::CustomSorter::new(|a, b| {
+        let (Some(fa), Some(fb)) = (a.downcast_ref::<FileObject>(), b.downcast_ref::<FileObject>())
+        else {
+            return gtk::Ordering::Equal;
+        };
+        fa.ensure_stat();
+        fb.ensure_stat();
+        fa.size().cmp(&fb.size()).into()
+    });
+    let modified_sorter = gtk::CustomSorter::new(|a, b| {
+        let (Some(fa), Some(fb)) = (a.downcast_ref::<FileObject>(), b.downcast_ref::<FileObject>())
+        else {
+            return gtk::Ordering::Equal;
+        };
+        fa.ensure_stat();
+        fb.ensure_stat();
+        fa.modified().cmp(&fb.modified()).into()
+    });
+    let type_sorter = gtk::CustomSorter::new(|a, b| {
+        let (Some(fa), Some(fb)) = (a.downcast_ref::<FileObject>(), b.downcast_ref::<FileObject>())
+        else {
+            return gtk::Ordering::Equal;
+        };
+        sortutil::natural_cmp(
+            type_label(Path::new(&fa.path())),
+            type_label(Path::new(&fb.path())),
+        )
+        .then_with(|| sortutil::natural_cmp(&fa.name(), &fb.name()))
+        .into()
+    });
     let name_col = gtk::ColumnViewColumn::new(Some("Name"), Some(name_factory));
     name_col.set_expand(true);
     name_col.set_resizable(true);
+    name_col.set_sorter(Some(&name_sorter));
     column_view.append_column(&name_col);
-    column_view.append_column(&text_column("Size", true, 90, |f| {
+    let size_col = text_column("Size", true, 90, |f| {
         if f.size() < 0 {
             "—".to_string()
         } else {
             glib::format_size(f.size() as u64).to_string()
         }
-    }));
-    column_view.append_column(&text_column("Modified", false, 160, |f| {
+    });
+    size_col.set_sorter(Some(&size_sorter));
+    column_view.append_column(&size_col);
+    let modified_col = text_column("Modified", false, 160, |f| {
         if f.modified() <= 0 {
             "—".to_string()
         } else {
@@ -1134,10 +1239,21 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|_| "—".to_string())
         }
-    }));
-    column_view.append_column(&text_column("Type", false, 150, |f| {
+    });
+    modified_col.set_sorter(Some(&modified_sorter));
+    column_view.append_column(&modified_col);
+    let type_col = text_column("Type", false, 150, |f| {
         type_label(Path::new(&f.path())).to_string()
-    }));
+    });
+    type_col.set_sorter(Some(&type_sorter));
+    column_view.append_column(&type_col);
+    // Route both views' models through the column view's sorter:
+    // header clicks in the details view then sort the shared model
+    // (so the grid follows the same order), with the direction
+    // indicator in the header.
+    let sort_model = gtk::SortListModel::new(Some(file_store.clone()), column_view.sorter());
+    selection.set_model(Some(&sort_model));
+    list_selection.set_model(Some(&sort_model));
     let list_scroll = gtk::ScrolledWindow::builder().child(&column_view).hexpand(true).vexpand(true).build();
 
     let empty_page = adw::StatusPage::builder()
@@ -1186,6 +1302,12 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
         grid: grid.clone(),
         column_view: column_view.clone(),
         file_store,
+        name_col: name_col.clone(),
+        size_col: size_col.clone(),
+        modified_col: modified_col.clone(),
+        type_col: type_col.clone(),
+        sort_key: Cell::new(init_sort),
+        sort_desc: Cell::new(init_sort_desc),
         selection: selection.clone(),
         list_selection: list_selection.clone(),
         view: Cell::new(init_view),
@@ -1201,6 +1323,38 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
         context_tag: RefCell::new(None),
     });
 
+    // Column sorting: persist every header-click change, then
+    // restore the persisted sort (default: Name ascending).
+    if let Some(sorter) = column_view
+        .sorter()
+        .and_then(|s| s.downcast::<gtk::ColumnViewSorter>().ok())
+    {
+        let ui2 = ui.clone();
+        sorter.connect_primary_sort_column_notify(move |s| {
+            persist_sort_from_sorter(&ui2, s);
+        });
+        let ui2 = ui.clone();
+        sorter.connect_primary_sort_order_notify(move |s| {
+            persist_sort_from_sorter(&ui2, s);
+        });
+    }
+    {
+        let sort_col = match init_sort {
+            sortutil::SortKey::Name => &name_col,
+            sortutil::SortKey::Size => &size_col,
+            sortutil::SortKey::Modified => &modified_col,
+            sortutil::SortKey::Type => &type_col,
+        };
+        column_view.sort_by_column(
+            Some(sort_col),
+            if init_sort_desc {
+                gtk::SortType::Descending
+            } else {
+                gtk::SortType::Ascending
+            },
+        );
+    }
+
     // View switcher + icon zoom wiring.
     {
         let ui2 = ui.clone();
@@ -1212,7 +1366,7 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
                 zo.set_sensitive(true);
                 zi.set_sensitive(true);
                 update_content_page(&ui2);
-                save_view_state(ui2.view.get(), ui2.icon_size.get(), ui2.previews.get());
+                save_view_state(ui2.view.get(), ui2.icon_size.get(), ui2.previews.get(), ui2.sort_key.get(), ui2.sort_desc.get());
             }
         });
     }
@@ -1226,7 +1380,7 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
                 zo.set_sensitive(false);
                 zi.set_sensitive(false);
                 update_content_page(&ui2);
-                save_view_state(ui2.view.get(), ui2.icon_size.get(), ui2.previews.get());
+                save_view_state(ui2.view.get(), ui2.icon_size.get(), ui2.previews.get(), ui2.sort_key.get(), ui2.sort_desc.get());
             }
         });
     }
@@ -1236,7 +1390,7 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
             let cur = ui2.icon_size.get();
             if let Some(next) = ICON_STEPS.iter().copied().filter(|s| *s > cur).min() {
                 ui2.icon_size.set(next);
-                save_view_state(ui2.view.get(), next, ui2.previews.get());
+                save_view_state(ui2.view.get(), next, ui2.previews.get(), ui2.sort_key.get(), ui2.sort_desc.get());
                 let paths = store_paths(&ui2);
                 fill_files(&ui2, &paths);
             }
@@ -1248,7 +1402,7 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
             let cur = ui2.icon_size.get();
             if let Some(prev) = ICON_STEPS.iter().copied().filter(|s| *s < cur).max() {
                 ui2.icon_size.set(prev);
-                save_view_state(ui2.view.get(), prev, ui2.previews.get());
+                save_view_state(ui2.view.get(), prev, ui2.previews.get(), ui2.sort_key.get(), ui2.sort_desc.get());
                 let paths = store_paths(&ui2);
                 fill_files(&ui2, &paths);
             }
@@ -1262,7 +1416,7 @@ fn build_ui(app: &adw::Application) -> Rc<Ui> {
         preview_btn.connect_toggled(move |btn| {
             let on = btn.is_active();
             ui2.previews.set(on);
-            save_view_state(ui2.view.get(), ui2.icon_size.get(), on);
+            save_view_state(ui2.view.get(), ui2.icon_size.get(), on, ui2.sort_key.get(), ui2.sort_desc.get());
             let paths = store_paths(&ui2);
             fill_files(&ui2, &paths);
         });
@@ -1630,7 +1784,11 @@ fn wire_events(
         refresh_btn.connect_clicked(move |_| refresh_all(&ui));
     }
 
-    // Search: Enter runs the backend boolean query; Esc clears.
+    // Search: Enter matches the query against every tagged file's
+    // name and tag names, client-side (see search.rs) — fuzzy for
+    // plain text, regex when the query uses regex syntax. Esc
+    // clears back to the browsed tag/dir. (The portal chooser keeps
+    // its own boolean tag grammar; this box no longer uses it.)
     {
         let ui2 = ui.clone();
         ui.search.connect_activate(move |entry| {
@@ -1639,8 +1797,23 @@ fn wire_events(
             if query.trim().is_empty() {
                 return;
             }
-            match backend::query_files(&query) {
-                Ok(paths) => {
+            let t = std::time::Instant::now();
+            let result = db::open_ro().and_then(|conn| db::all_files_with_tags(&conn));
+            match result {
+                Ok(rows) => {
+                    let items: Vec<search::SearchItem> = rows
+                        .into_iter()
+                        .map(|(path, tags)| search::SearchItem::new(path, tags))
+                        .collect();
+                    let paths = search::run_search(&items, &query);
+                    if timing_on() {
+                        eprintln!(
+                            "[patina-timing] search {:?} over {} files: {:?}",
+                            query,
+                            items.len(),
+                            t.elapsed()
+                        );
+                    }
                     ui.searching.set(true);
                     ui.content_title.set_text(&format!(
                         "Results for '{}' — {} file{}",

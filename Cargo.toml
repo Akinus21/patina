@@ -15,6 +15,10 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 zbus = "5"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 serde = { version = "1", features = ["derive"] }
+# Main-window search matching (src/search.rs): skim scoring for
+# fuzzy queries, the regex crate for pattern queries.
+fuzzy-matcher = "0.3"
+regex = "1"
 
 [profile.release]
 lto = true

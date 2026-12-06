@@ -59,23 +59,3 @@ pub fn new_tag(name: &str, description: &str) -> Result<(), String> {
 pub fn delete_tag(name: &str) -> Result<(), String> {
     run(&["delete-tag", name, "--force"]).map(|_| ())
 }
-
-/// Boolean tag query through the backend's own query engine
-/// (`work and not archived`). Returns matching file paths.
-pub fn query_files(query: &str) -> Result<Vec<String>, String> {
-    let out = run(&["files", query])?;
-    let mut files = Vec::new();
-    for line in out.lines() {
-        let line = line.trim();
-        if line.is_empty()
-            || line.starts_with("No files")
-            || line.starts_with("Listing")
-            || line.starts_with("corten ")
-            || line.contains("starting up")
-        {
-            continue;
-        }
-        files.push(line.to_string());
-    }
-    Ok(files)
-}

@@ -135,6 +135,34 @@ pub fn files_under_dir(conn: &Connection, dir: &str) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
+/// Every tagged file with all of its tag names: (path, tags),
+/// paths and tags both ordered by name. One JOIN over the whole
+/// corpus — the main window's search matches client-side over this
+/// (see search.rs), which keeps matching instant and lets it rank.
+pub fn all_files_with_tags(conn: &Connection) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT ft.file_path, t.name FROM file_tags ft \
+             JOIN tags t ON t.id = ft.tag_id \
+             ORDER BY ft.file_path, t.name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for r in rows {
+        let (path, tag) = r.map_err(|e| e.to_string())?;
+        match out.last_mut() {
+            Some((p, tags)) if *p == path => tags.push(tag),
+            _ => out.push((path, vec![tag])),
+        }
+    }
+    Ok(out)
+}
+
 /// All tag names attached to one file.
 pub fn tags_for_file(conn: &Connection, file_path: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
