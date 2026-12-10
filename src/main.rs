@@ -220,7 +220,7 @@ struct Ui {
 // ---------------------------------------------------------------------------
 //
 // The host icon-theme lookup cannot be trusted for mimetype icons: on
-// Gabriel's machine (GTK 4.22 + the AKSprayPaint-generated Purple_Haze
+// Akinus21's machine (GTK 4.22 + the AKSprayPaint-generated Purple_Haze
 // theme) GtkIconTheme resolves only *-symbolic names and returns
 // image-missing for every mimetype icon, even though the theme ships
 // perfectly good SVGs (x-office-document, image-x-generic, ... all load
